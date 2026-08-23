@@ -285,11 +285,17 @@ public partial class MainViewModel : ObservableObject
 
             Dispatch(() =>
             {
-                IsProgressVisible = firstBuild;
+                IsProgressVisible = true;
+                IsIndexing = true;
                 StatusText = firstBuild ? "Building semantic index (first time)..." : "Updating semantic index...";
             });
 
-            var progress = new Progress<double>(p => Dispatch(() => ProgressValue = p));
+            string phase = firstBuild ? "Building semantic index" : "Updating semantic index";
+            var progress = new Progress<double>(p => Dispatch(() =>
+            {
+                ProgressValue = p;
+                StatusText = $"{phase}... {p:F0}% ({_semantic.ChunkCount} chunks, {_foundry.EmbeddingModelLabel})";
+            }));
             // Reconcile embeds only new/changed files; a fresh index reconciles into a full build.
             await _semantic.ReconcileAsync(repoId, _repo.Current!.RootPath, progress, CancellationToken.None);
 
@@ -310,7 +316,7 @@ public partial class MainViewModel : ObservableObject
         finally
         {
             _semanticBuildGate.Release();
-            Dispatch(() => { IsProgressVisible = false; ProgressValue = 0; });
+            Dispatch(() => { IsProgressVisible = false; IsIndexing = false; ProgressValue = 0; });
         }
     }
 

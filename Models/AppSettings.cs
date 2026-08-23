@@ -27,6 +27,7 @@ public class AppDefaults
     public string EmbeddingModelAlias { get; set; } = "qwen3-embedding-0.6b";
     public bool SemanticEnabled { get; set; } = true;
     public int SemanticMaxChunks { get; set; } = 4000;
+    public int SemanticMaxChunksPerFile { get; set; } = 50;
     public int SemanticChunkLines { get; set; } = 40;
     public int SemanticChunkOverlap { get; set; } = 8;
     public int SemanticTopK { get; set; } = 12;
@@ -44,4 +45,5 @@ public class AppDefaults
     public int ContextWindowTokens { get; set; } = 8192;
     public double CompactionThresholdRatio { get; set; } = 0.65;
     public List<string> IgnoreGlobs { get; set; } = new();
+    public List<string> SkipIndexExtensions { get; set; } = new();
 }

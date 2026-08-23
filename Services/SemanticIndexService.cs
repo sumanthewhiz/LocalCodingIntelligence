@@ -123,8 +123,8 @@ public class SemanticIndexService : ISemanticIndexService
             catch (Exception ex) { _logger.LogWarning(ex, "Semantic index failed for {File}", file); }
 
             done++;
-            if (done % 5 == 0 || done == total) progress?.Report((double)done / total * 100.0);
-            if (done % 50 == 0 && dirty) { await SaveAsync(repoId); dirty = false; } // resumable checkpoint
+            progress?.Report((double)done / total * 100.0);
+            if (done % 25 == 0 && dirty) { await SaveAsync(repoId); dirty = false; } // resumable checkpoint
             if (ChunkCount >= maxChunks)
             {
                 _logger.LogInformation("Semantic index reached the {Max}-chunk cap; stopping.", maxChunks);
@@ -279,6 +279,17 @@ public class SemanticIndexService : ISemanticIndexService
         int overlap = Math.Clamp(_settings.Defaults.SemanticChunkOverlap, 0, size - 1);
         int step = Math.Max(1, size - overlap);
 
+        // Per-file chunk cap: for very large files, grow the window so the whole file is still
+        // covered but with at most ~MaxChunksPerFile embeddings (keeps big files from stalling
+        // the build on the slow on-device embedding model).
+        int maxPerFile = Math.Max(1, _settings.Defaults.SemanticMaxChunksPerFile);
+        int estChunks = (lines.Length + step - 1) / step;
+        if (estChunks > maxPerFile)
+        {
+            step = Math.Max(step, (lines.Length + maxPerFile - 1) / maxPerFile);
+            size = step + overlap;
+        }
+
         for (int start = 0; start < lines.Length; start += step)
         {
             int end = Math.Min(lines.Length, start + size);
@@ -297,7 +308,7 @@ public class SemanticIndexService : ISemanticIndexService
             var text = sb.ToString();
             if (text.Trim().Length == 0) { if (end >= lines.Length) break; else continue; }
             yield return new Window(start + 1, end,
-                text.Length > 4000 ? text[..4000] : text,
+                text.Length > 6000 ? text[..6000] : text,
                 preview.Length > 160 ? preview[..160] : preview);
             if (end >= lines.Length) break;
         }

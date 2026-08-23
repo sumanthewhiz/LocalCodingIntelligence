@@ -79,7 +79,17 @@ public class SettingsService : ISettingsService
         {
             Defaults.IgnoreGlobs = new List<string>
             {
-                ".git", "node_modules", "bin", "obj", ".vs", "dist", "out", "packages"
+                ".git", "node_modules", "bin", "obj", ".vs", "dist", "out", "packages",
+                "Debug", "Release", "x64", "x86", "ARM64", "ipch", ".tlog"
+            };
+        }
+        if (Defaults.SkipIndexExtensions.Count == 0)
+        {
+            Defaults.SkipIndexExtensions = new List<string>
+            {
+                ".tlog", ".obj", ".iobj", ".pdb", ".exe", ".dll", ".lib", ".ilk", ".exp",
+                ".pch", ".idb", ".ipdb", ".res", ".recipe", ".lastbuildstate", ".suo", ".cache",
+                ".zip", ".7z", ".gz", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".pdf", ".dat", ".bin"
             };
         }
     }

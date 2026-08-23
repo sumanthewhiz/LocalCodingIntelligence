@@ -8,6 +8,7 @@ public class RepositoryService : IRepositoryService
     private readonly ISettingsService _settings;
     private readonly ILogger<RepositoryService> _logger;
     private HashSet<string> _ignoreNames = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _skipExtensions = new(StringComparer.OrdinalIgnoreCase);
 
     public RepositoryState? Current { get; private set; }
 
@@ -34,6 +35,10 @@ public class RepositoryService : IRepositoryService
                 ? _settings.Settings.IgnoreGlobs
                 : _settings.Defaults.IgnoreGlobs,
             StringComparer.OrdinalIgnoreCase);
+
+        _skipExtensions = new HashSet<string>(
+            _settings.Defaults.SkipIndexExtensions,
+            StringComparer.OrdinalIgnoreCase);
     }
 
     public void Close() => Current = null;
@@ -41,6 +46,7 @@ public class RepositoryService : IRepositoryService
     public bool IsIgnored(string fullPath)
     {
         if (Current is null) return true;
+        if (_skipExtensions.Contains(Path.GetExtension(fullPath))) return true;
         var rel = ToRepoRelative(fullPath);
         var parts = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         return parts.Any(p => _ignoreNames.Contains(p));
@@ -73,7 +79,8 @@ public class RepositoryService : IRepositoryService
             }
             foreach (var file in files)
             {
-                if (!IsIgnoredName(Path.GetFileName(file)))
+                var name = Path.GetFileName(file);
+                if (!IsIgnoredName(name) && !_skipExtensions.Contains(Path.GetExtension(name)))
                     yield return file;
             }
         }

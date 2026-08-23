@@ -115,6 +115,8 @@ CRITICAL rules:
         bool buildVerified = false;   // a build has run since the most recent edit
         bool buildFixTried = false;
         BuildResult? buildVerdict = null;
+        var callCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var cachedObs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         for (int iter = 0; iter < maxIter; iter++)
         {
@@ -205,17 +207,48 @@ CRITICAL rules:
                 break;
             }
 
+            // Detect a model stuck repeating the same tool call (a common weak-model loop).
+            var sig = SignatureOf(call);
+            int prior = callCounts.GetValueOrDefault(sig);
+            callCounts[sig] = prior + 1;
+
+            // Third time it asks for the exact same thing -> stop looping and answer from context.
+            if (callCounts[sig] >= 3)
+            {
+                onStep(new AgentStep("model-said",
+                    "Model kept repeating the same step - wrapping up with the information already gathered."));
+                onStep(new AgentStep("final", "Broke a repeating tool loop; composing an answer."));
+                finalAnswer = await ForceFinalAnswerAsync(session, retrieval.Context, userMessage, scratch, onToken, ct);
+                break;
+            }
+
             onStep(new AgentStep("model-said", $"Model requested the '{call.Action}' tool."));
             onStep(new AgentStep("tool", DescribeAction(call)));
-            var (observation, mutated) = await ExecuteToolAsync(call, ct);
-            if (mutated) { edited = true; buildVerified = false; buildVerdict = null; }
-            if (call.Action.Equals("build", StringComparison.OrdinalIgnoreCase))
+
+            string observation;
+            bool mutated = false;
+            if (prior >= 1 && cachedObs.TryGetValue(sig, out var cached))
             {
-                buildVerified = true;
-                buildVerdict = new BuildResult(
-                    observation.StartsWith("Build succeeded", StringComparison.OrdinalIgnoreCase), observation);
+                // Exact repeat: don't re-run it; return the same result with a firm nudge to finish.
+                observation = cached +
+                    "\n\n[NOTE: This is identical to your previous call and returned the same result. " +
+                    "Do NOT run it again. Use the information you already have and reply now with a single " +
+                    "{\"action\":\"final\",\"answer\":\"...\"} JSON block.]";
+                onStep(new AgentStep("observation", "(repeat suppressed) reminding the model to finish."));
             }
-            onStep(new AgentStep("observation", SummariseObservation(call.Action, observation)));
+            else
+            {
+                (observation, mutated) = await ExecuteToolAsync(call, ct);
+                cachedObs[sig] = observation;
+                if (mutated) { edited = true; buildVerified = false; buildVerdict = null; }
+                if (call.Action.Equals("build", StringComparison.OrdinalIgnoreCase))
+                {
+                    buildVerified = true;
+                    buildVerdict = new BuildResult(
+                        observation.StartsWith("Build succeeded", StringComparison.OrdinalIgnoreCase), observation);
+                }
+                onStep(new AgentStep("observation", SummariseObservation(call.Action, observation)));
+            }
 
             scratch.Add(new ChatMessage
             {
@@ -234,12 +267,11 @@ CRITICAL rules:
 
             if (iter == maxIter - 1)
             {
-                onStep(new AgentStep("final", "Reached the step limit."));
+                onStep(new AgentStep("final", "Reached the step limit; composing an answer."));
                 finalAnswer = (wantsEdit && !edited)
                     ? "I hit the step limit without being able to apply the change, so the files are unchanged. " +
-                      "Please try again or use a stronger local model such as qwen2.5-coder-7b (Model menu)."
-                    : (edited ? "I applied changes but ran out of agent steps. " : "I reached the maximum number of agent steps. ")
-                      + "Here is what I found so far:\n" + observation;
+                      "Please try again or rephrase the request."
+                    : await ForceFinalAnswerAsync(session, retrieval.Context, userMessage, scratch, onToken, ct);
             }
         }
 
@@ -250,6 +282,64 @@ CRITICAL rules:
 
     private static int CountWords(string s) =>
         s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+
+    /// <summary>Stable signature for a tool call, used to detect exact repeats.</summary>
+    private static string SignatureOf(ToolCall c)
+    {
+        string old = c.OldString is null ? "" : c.OldString.Length <= 40 ? c.OldString : c.OldString[..40];
+        return string.Join('|', c.Action.ToLowerInvariant(), c.Path, c.Query,
+            c.StartLine?.ToString() ?? "", c.EndLine?.ToString() ?? "", old);
+    }
+
+    /// <summary>
+    /// Forces the model to answer from what it has already gathered, with no further tools.
+    /// Used to break repeating tool loops and when the step limit is hit.
+    /// </summary>
+    private async Task<string> ForceFinalAnswerAsync(ChatSession session, string rag, string userMessage,
+        List<ChatMessage> scratch, Action<string> onToken, CancellationToken ct)
+    {
+        var messages = BuildMessages(session, rag, userMessage, scratch);
+        messages.Add(new ChatMessage
+        {
+            Role = ChatRole.System,
+            Content = "You now have enough information from the steps above. Answer the user's question " +
+                      "DIRECTLY in plain prose. Do NOT call any tool. Do NOT output JSON or a code block."
+        });
+
+        var sb = new StringBuilder();
+        try
+        {
+            await foreach (var token in _foundry.StreamChatAsync(messages, ct))
+            {
+                sb.Append(token);
+                onToken(token);
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { _logger.LogWarning(ex, "Forced final answer failed."); }
+
+        var text = StripJsonFences(sb.ToString()).Trim();
+        return string.IsNullOrWhiteSpace(text)
+            ? "I gathered some context but couldn't compose a concise answer. Please rephrase or ask about a specific file."
+            : text;
+    }
+
+    private static string StripJsonFences(string s)
+    {
+        // If the model still emitted a json action, surface its "answer" field or drop the block.
+        var m = JsonBlockRegex.Match(s);
+        if (m.Success)
+        {
+            try
+            {
+                var call = JsonSerializer.Deserialize<ToolCall>(m.Groups[1].Value, ToolCall.JsonOptions);
+                if (!string.IsNullOrWhiteSpace(call?.Answer)) return call!.Answer!;
+            }
+            catch { }
+            return s.Replace(m.Value, "").Trim();
+        }
+        return s;
+    }
 
     private static string JoinFiles(IReadOnlyList<string> files)
     {
@@ -479,15 +569,21 @@ CRITICAL rules:
         try
         {
             var lines = File.ReadAllLines(abs);
-            // For small files, always return the whole file so the model has full context to edit.
-            bool wholeFile = lines.Length <= 300;
-            int start = wholeFile ? 1 : Math.Max(1, startLine ?? 1);
-            int end = wholeFile ? lines.Length : Math.Min(lines.Length, endLine ?? lines.Length);
-            if (end - start > 500) end = start + 500; // cap
-            // Return RAW file text (no line-number prefixes) so the model can copy an exact
-            // oldString for apply_edit. Numbered output would pollute oldString and cause
-            // "oldString not found".
+            int total = lines.Length;
+
+            // Small/medium files: return the WHOLE file, raw (so the model has full context and can
+            // copy an exact oldString for apply_edit). Avoids tiny reads that trigger re-read loops.
+            if (total <= 400)
+                return total == 0 ? "(empty file)" : string.Join("\n", lines) + "\n";
+
+            // Large file: honor the requested range but guarantee a useful minimum window, and tell
+            // the model the total size + which slice it got so it doesn't blindly re-read the same part.
+            int start = Math.Max(1, startLine ?? 1);
+            int end = endLine.HasValue ? Math.Min(total, Math.Max(endLine.Value, start)) : Math.Min(total, start + 200);
+            if (end - start < 80) end = Math.Min(total, start + 80); // minimum useful window
+            if (end - start > 400) end = start + 400;                // cap
             var sb = new StringBuilder();
+            sb.AppendLine($"// {_repo.ToRepoRelative(abs)} - lines {start}-{end} of {total}");
             for (int i = start; i <= end; i++)
                 sb.AppendLine(lines[i - 1]);
             return sb.ToString();

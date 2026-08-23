@@ -191,6 +191,13 @@ Safety: all paths are validated to stay **inside the repo root**, ignored/binary
 refused, and the loop is bounded by `MaxAgentIterations`. Every edit is written atomically
 (temp file + move) and immediately re-indexed.
 
+**Loop guard:** weak local models can get stuck repeating the same tool call (e.g. re-reading the
+same file). The orchestrator fingerprints each tool call; an exact repeat is not re-executed (the
+prior result is returned with a nudge to finish), and after a few repeats — or on hitting the step
+limit — it forces a final, tool-free answer from the context already gathered instead of looping.
+`read_file` also returns whole small/medium files (and a generous, labeled window for large ones)
+so a single read is usually enough to answer.
+
 ---
 
 ## Retrieval: hybrid trigram + semantic index
@@ -235,9 +242,12 @@ up to date incrementally — it is **never** fully rebuilt on startup:
 - **Session edits** (files changed by prompts) update the index immediately.
 - The build is **resumable**: progress is checkpointed to disk periodically, so an interrupted
   first build continues from where it left off on the next open instead of starting over.
-- The embedding model is CPU-only in the Foundry catalog (no NPU variant is offered), so speed is
-  addressed by this incremental design, batching, and a `SemanticMaxChunks` cap rather than by a
-  model swap.
+- The embedding model is CPU-only in the Foundry catalog (no NPU variant is offered), so first-build
+  speed is bounded by **excluding build artifacts** (build-output dirs and binary/artifact
+  extensions — see `IgnoreGlobs` / `SkipIndexExtensions`), a **per-file chunk cap**
+  (`SemanticMaxChunksPerFile`, large files use bigger windows), batching, and the overall
+  `SemanticMaxChunks` cap — rather than by swapping the model. The build runs in the background with
+  a live progress indicator, and subsequent opens only reconcile the delta.
 
 ### Fusion (Reciprocal Rank Fusion)
 Both the `search_code` tool and the up-front RAG context builder (`CodeRetrievalService`) run the
@@ -361,6 +371,7 @@ last repo, its index, chat history, and open tabs.
 | `EmbeddingModelAlias` | `qwen3-embedding-0.6b` | Local embedding model for the semantic index. |
 | `SemanticEnabled` | `true` | Enable the semantic index + hybrid fusion (false = trigram-only). |
 | `SemanticMaxChunks` | `4000` | Cap on embedded chunks per repo (bounds build time/memory). |
+| `SemanticMaxChunksPerFile` | `50` | Cap on chunks per file; large files use bigger windows so the whole file is still covered with bounded embeddings. |
 | `SemanticChunkLines` / `SemanticChunkOverlap` | `40` / `8` | Chunk window size and overlap (lines). |
 | `SemanticTopK` | `12` | Semantic candidates fused per query. |
 | `SemanticEmbedBatch` | `32` | Chunks embedded per model call (throughput). |
@@ -373,7 +384,8 @@ last repo, its index, chat history, and open tabs.
 | `MaxAgentIterations` | `8` | Upper bound on tool-loop steps per turn. |
 | `ContextWindowTokens` | `8192` | Assumed model context window (drives compaction). |
 | `CompactionThresholdRatio` | `0.65` | Fraction of the window at which history is compacted. |
-| `IgnoreGlobs` | `.git, node_modules, bin, obj, ...` | Directories/files excluded from the tree and index. |
+| `IgnoreGlobs` | `.git, node_modules, bin, obj, .vs, Debug, Release, x64, ARM64, ...` | Directories/files excluded from the tree and both indexes (includes common build-output dirs). |
+| `SkipIndexExtensions` | `.tlog, .obj, .pdb, .exe, .dll, .res, .png, ...` | File extensions never indexed (build artifacts, binaries, images). |
 
 Per-user state lives in `settings.json` (last repo, selected model, open tabs, splitter/pane
 state).
