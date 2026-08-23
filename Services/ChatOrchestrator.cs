@@ -12,6 +12,7 @@ public class ChatOrchestrator : IChatOrchestrator
     private readonly ICodeRetrievalService _retrieval;
     private readonly IRepositoryService _repo;
     private readonly IWorkspaceEditService _edit;
+    private readonly IBuildService _build;
     private readonly ITrigramIndexService _index;
     private readonly IChatStore _chatStore;
     private readonly ISettingsService _settings;
@@ -22,6 +23,7 @@ public class ChatOrchestrator : IChatOrchestrator
         ICodeRetrievalService retrieval,
         IRepositoryService repo,
         IWorkspaceEditService edit,
+        IBuildService build,
         ITrigramIndexService index,
         IChatStore chatStore,
         ISettingsService settings,
@@ -31,6 +33,7 @@ public class ChatOrchestrator : IChatOrchestrator
         _retrieval = retrieval;
         _repo = repo;
         _edit = edit;
+        _build = build;
         _index = index;
         _chatStore = chatStore;
         _settings = settings;
@@ -39,23 +42,34 @@ public class ChatOrchestrator : IChatOrchestrator
 
     private const string SystemPrompt = """
 You are a local coding agent operating on the user's repository, running fully on-device.
+You can READ files, MODIFY files on disk, and BUILD the project to check it compiles.
+
 To act, reply with a SINGLE fenced ```json code block containing exactly one action object.
-Never fabricate file contents - always read_file before editing.
+Output only that JSON block - no prose around it.
 
 Available actions (JSON "action" field):
 - {"action":"search_code","query":"text"}            -> search the repo (trigram index)
 - {"action":"list_dir","path":"relative/dir"}         -> list a directory
-- {"action":"read_file","path":"relative/file","startLine":1,"endLine":80} -> read a file (line range optional)
-- {"action":"write_file","path":"relative/file","content":"FULL new content"} -> overwrite/create
-- {"action":"create_file","path":"relative/file","content":"..."}
-- {"action":"apply_edit","path":"relative/file","oldString":"unique existing text","newString":"replacement"}
-- {"action":"delete_file","path":"relative/file"}
-- {"action":"final","answer":"your final answer to the user"}
+- {"action":"read_file","path":"relative/file","startLine":1,"endLine":80} -> read a file (range optional)
+- {"action":"apply_edit","path":"relative/file","oldString":"unique existing text","newString":"replacement"} -> change part of a file
+- {"action":"write_file","path":"relative/file","content":"FULL new file content"} -> overwrite or create a whole file
+- {"action":"create_file","path":"relative/file","content":"..."} -> create a new file
+- {"action":"delete_file","path":"relative/file"}     -> delete a file
+- {"action":"build"}                                   -> compile the repository and get any errors
+- {"action":"final","answer":"your answer to the user"} -> finish
 
-Rules:
-- All paths are repository-relative.
-- Emit only ONE json block per reply, nothing else.
-- When you have enough information, use the "final" action.
+CRITICAL rules:
+- If the user asks you to add, change, fix, refactor, implement, rename, or remove code, you MUST
+  actually modify the file(s) using apply_edit / write_file / create_file. Do NOT merely describe or
+  suggest the change - make it on disk. Suggestions without an edit are a failure.
+- To modify an existing file, PREFER apply_edit - it keeps the rest of the file intact. Always
+  read_file first and copy oldString from the file so it matches a unique span. Only use write_file
+  to create a new file or when your content is the file's COMPLETE new text - never a fragment.
+- After you finish editing code, run build to confirm it still compiles. If build reports errors,
+  read the affected file, fix them, and build again.
+- Use final only once the change is actually applied and (when you edited code) build succeeds. In
+  the final answer, briefly state what you changed and the build result.
+- All paths are repository-relative. Emit exactly ONE json block per reply.
 """;
 
     public async Task<string> RunTurnAsync(
@@ -75,9 +89,11 @@ Rules:
         var session = _chatStore.Session;
         var modelName = _foundry.ActiveModel.Alias;
         var device = _foundry.DeviceLabel;
+        bool wantsEdit = IsMutationRequest(userMessage);
 
         onStep(new AgentStep("prompt",
-            $"Received your prompt ({CountWords(userMessage)} words). Preparing local context."));
+            $"Received your prompt ({CountWords(userMessage)} words)." +
+            (wantsEdit ? " Looks like a change request - I'll edit files and verify the build." : " Preparing local context.")));
 
         // Retrieve relevant code from the on-device trigram index.
         var retrieval = _retrieval.BuildContext(userMessage, activeDocumentPath);
@@ -90,6 +106,11 @@ Rules:
         int maxIter = _settings.Defaults.MaxAgentIterations;
         string finalAnswer = string.Empty;
         var scratch = new List<ChatMessage>();
+        bool edited = false;
+        int enforceCount = 0;
+        bool buildVerified = false;   // a build has run since the most recent edit
+        bool buildFixTried = false;
+        BuildResult? buildVerdict = null;
 
         for (int iter = 0; iter < maxIter; iter++)
         {
@@ -97,7 +118,7 @@ Rules:
 
             onStep(new AgentStep("model-call", iter == 0
                 ? $"Sent prompt + retrieved context to {modelName} ({device}). Reasoning..."
-                : $"Sent the tool result back to {modelName} ({device}) to continue (step {iter + 1})."));
+                : $"Sent the result back to {modelName} ({device}) to continue (step {iter + 1})."));
 
             var prompt = BuildMessages(session, retrieval.Context, userMessage, scratch);
             var raw = new StringBuilder();
@@ -111,26 +132,85 @@ Rules:
             var response = raw.ToString();
             var call = ParseAction(response);
 
-            if (call is null)
+            // The model wants to stop (explicit "final", or plain prose with no action).
+            if (call is null || call.Action.Equals("final", StringComparison.OrdinalIgnoreCase))
             {
-                // Model returned plain prose: treat as final answer.
-                onStep(new AgentStep("model-said", "Model replied directly (no tool needed)."));
-                finalAnswer = response.Trim();
-                onStep(new AgentStep("final", "Composed the final answer."));
-                break;
-            }
+                // 1. A change request must actually modify code before finishing (bounded retries).
+                if (wantsEdit && !edited && enforceCount < 2)
+                {
+                    enforceCount++;
+                    onStep(new AgentStep("model-said",
+                        "Model answered without changing code - instructing it to apply the edit for real."));
+                    scratch.Add(new ChatMessage
+                    {
+                        Role = ChatRole.System,
+                        Content = enforceCount == 1 ? EnforceEditPrompt : EnforceEditPromptStrong,
+                        IsTransient = true,
+                        TokenEstimate = ChatMessage.EstimateTokens(EnforceEditPromptStrong)
+                    });
+                    continue;
+                }
 
-            if (call.Action.Equals("final", StringComparison.OrdinalIgnoreCase))
-            {
-                onStep(new AgentStep("model-said", "Model has enough information and chose to answer."));
-                finalAnswer = call.Answer ?? response.Trim();
-                onStep(new AgentStep("final", "Composed the final answer."));
+                // 2. If code was edited but never compiled, verify it now (and offer one fix pass).
+                if (edited && !buildVerified && _build.CanBuild)
+                {
+                    onStep(new AgentStep("tool", "Building the project to check it compiles..."));
+                    buildVerdict = await _build.BuildAsync(ct);
+                    buildVerified = true;
+                    onStep(new AgentStep("observation", Truncate(buildVerdict.Summary, 500)));
+
+                    if (!buildVerdict.Success && !buildFixTried)
+                    {
+                        buildFixTried = true;
+                        buildVerified = false;
+                        onStep(new AgentStep("model-said", "Build failed - asking the model to fix the errors."));
+                        scratch.Add(new ChatMessage
+                        {
+                            Role = ChatRole.System,
+                            Content = "Your change does NOT compile. Fix these build errors by editing the " +
+                                "file(s) with apply_edit/write_file, then reply:\n" + buildVerdict.Summary,
+                            IsTransient = true,
+                            TokenEstimate = ChatMessage.EstimateTokens(buildVerdict.Summary)
+                        });
+                        continue;
+                    }
+                }
+
+                // 3. Compose the answer - honestly. Never claim a change that did not happen.
+                if (wantsEdit && !edited)
+                {
+                    onStep(new AgentStep("final", "No change was applied."));
+                    finalAnswer =
+                        "I could not apply that change automatically with the current model, so the files on " +
+                        "disk are unchanged. Please try again, or switch to a stronger local model such as " +
+                        "qwen2.5-coder-7b (Model menu) for reliable code edits.";
+                }
+                else
+                {
+                    onStep(new AgentStep("model-said",
+                        call is null ? "Model replied directly." : "Model chose to answer."));
+                    finalAnswer = call?.Answer ?? response.Trim();
+                    if (edited && buildVerdict is not null)
+                        finalAnswer = finalAnswer.TrimEnd() + "\n\nBuild check: " +
+                            (buildVerdict.Success ? "compiles cleanly (0 errors)." : "FAILED.\n" + buildVerdict.Summary);
+                    onStep(new AgentStep("final",
+                        edited
+                            ? (buildVerdict?.Success == true ? "Change applied and verified to compile." : "Change applied.")
+                            : "Composed the final answer."));
+                }
                 break;
             }
 
             onStep(new AgentStep("model-said", $"Model requested the '{call.Action}' tool."));
             onStep(new AgentStep("tool", DescribeAction(call)));
-            var observation = await ExecuteToolAsync(call, ct);
+            var (observation, mutated) = await ExecuteToolAsync(call, ct);
+            if (mutated) { edited = true; buildVerified = false; buildVerdict = null; }
+            if (call.Action.Equals("build", StringComparison.OrdinalIgnoreCase))
+            {
+                buildVerified = true;
+                buildVerdict = new BuildResult(
+                    observation.StartsWith("Build succeeded", StringComparison.OrdinalIgnoreCase), observation);
+            }
             onStep(new AgentStep("observation", SummariseObservation(call.Action, observation)));
 
             scratch.Add(new ChatMessage
@@ -150,9 +230,12 @@ Rules:
 
             if (iter == maxIter - 1)
             {
-                onStep(new AgentStep("final", "Reached the step limit; summarizing findings."));
-                finalAnswer = "I reached the maximum number of agent steps. " +
-                    "Here is what I found so far:\n" + observation;
+                onStep(new AgentStep("final", "Reached the step limit."));
+                finalAnswer = (wantsEdit && !edited)
+                    ? "I hit the step limit without being able to apply the change, so the files are unchanged. " +
+                      "Please try again or use a stronger local model such as qwen2.5-coder-7b (Model menu)."
+                    : (edited ? "I applied changes but ran out of agent steps. " : "I reached the maximum number of agent steps. ")
+                      + "Here is what I found so far:\n" + observation;
             }
         }
 
@@ -179,9 +262,28 @@ Rules:
             "search_code" => "Index results:\n" + Truncate(trimmed, 300),
             "read_file" => $"Read {observation.Split('\n').Length} line(s) from file.",
             "list_dir" => "Directory listing:\n" + Truncate(trimmed, 200),
+            "build" => Truncate(trimmed, 500),
             _ => "Result: " + Truncate(trimmed, 200)
         };
     }
+
+    private const string EnforceEditPrompt =
+        "You have NOT modified any files yet, but the user asked you to change the code. " +
+        "Do not just describe the change. Use read_file to inspect the exact text, then use " +
+        "apply_edit (or write_file) to make the ACTUAL change on disk now. After editing, use the " +
+        "build action to verify it compiles. Reply with a single json action.";
+
+    private const string EnforceEditPromptStrong =
+        "You STILL have not changed any file. Stop explaining. If apply_edit keeps failing, use " +
+        "write_file and output the ENTIRE file content - the namespace, the class declaration, ALL " +
+        "existing members, PLUS your addition - as one complete file. Reply with a single write_file " +
+        "json action now.";
+
+    private static readonly Regex MutationRegex = new(
+        @"\b(add|create|implement|re-?implement|refactor|rename|change|modif(y|ies)|update|replace|remove|delete|fix|insert|append|introduce|extract|convert|migrate|rewrite)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static bool IsMutationRequest(string s) => MutationRegex.IsMatch(s);
 
     private List<ChatMessage> BuildMessages(ChatSession session, string rag, string userMessage,
         List<ChatMessage> scratch)
@@ -256,38 +358,52 @@ Rules:
         "create_file" => $"Creating {c.Path}...",
         "apply_edit" => $"Editing {c.Path}...",
         "delete_file" => $"Deleting {c.Path}...",
+        "build" => "Building the project to check it compiles...",
         _ => $"Running {c.Action}..."
     };
 
-    private async Task<string> ExecuteToolAsync(ToolCall call, CancellationToken ct)
+    private async Task<(string Message, bool Mutated)> ExecuteToolAsync(ToolCall call, CancellationToken ct)
     {
         try
         {
             switch (call.Action.ToLowerInvariant())
             {
                 case "search_code":
-                    return SearchCode(call.Query ?? string.Empty);
+                    return (SearchCode(call.Query ?? string.Empty), false);
                 case "list_dir":
-                    return ListDir(call.Path ?? ".");
+                    return (ListDir(call.Path ?? "."), false);
                 case "read_file":
-                    return ReadFile(call.Path ?? string.Empty, call.StartLine, call.EndLine);
+                    return (ReadFile(call.Path ?? string.Empty, call.StartLine, call.EndLine), false);
                 case "write_file":
-                    return (await _edit.WriteFileAsync(call.Path ?? "", call.Content ?? "")).Message;
+                {
+                    var r = await _edit.WriteFileAsync(call.Path ?? "", call.Content ?? "");
+                    return (r.Message, r.Success);
+                }
                 case "create_file":
-                    return (await _edit.CreateFileAsync(call.Path ?? "", call.Content ?? "")).Message;
+                {
+                    var r = await _edit.CreateFileAsync(call.Path ?? "", call.Content ?? "");
+                    return (r.Message, r.Success);
+                }
                 case "apply_edit":
-                    return (await _edit.ApplyEditAsync(call.Path ?? "", call.OldString ?? "",
-                        call.NewString ?? "")).Message;
+                {
+                    var r = await _edit.ApplyEditAsync(call.Path ?? "", call.OldString ?? "", call.NewString ?? "");
+                    return (r.Message, r.Success);
+                }
                 case "delete_file":
-                    return (await _edit.DeleteFileAsync(call.Path ?? "")).Message;
+                {
+                    var r = await _edit.DeleteFileAsync(call.Path ?? "");
+                    return (r.Message, r.Success);
+                }
+                case "build":
+                    return ((await _build.BuildAsync(ct)).Summary, false);
                 default:
-                    return $"Unknown action: {call.Action}";
+                    return ($"Unknown action: {call.Action}", false);
             }
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Tool execution failed: {Action}", call.Action);
-            return $"Error executing {call.Action}: {ex.Message}";
+            return ($"Error executing {call.Action}: {ex.Message}", false);
         }
     }
 
@@ -321,12 +437,17 @@ Rules:
         try
         {
             var lines = File.ReadAllLines(abs);
-            int start = Math.Max(1, startLine ?? 1);
-            int end = Math.Min(lines.Length, endLine ?? lines.Length);
-            if (end - start > 400) end = start + 400; // cap
+            // For small files, always return the whole file so the model has full context to edit.
+            bool wholeFile = lines.Length <= 300;
+            int start = wholeFile ? 1 : Math.Max(1, startLine ?? 1);
+            int end = wholeFile ? lines.Length : Math.Min(lines.Length, endLine ?? lines.Length);
+            if (end - start > 500) end = start + 500; // cap
+            // Return RAW file text (no line-number prefixes) so the model can copy an exact
+            // oldString for apply_edit. Numbered output would pollute oldString and cause
+            // "oldString not found".
             var sb = new StringBuilder();
             for (int i = start; i <= end; i++)
-                sb.AppendLine($"{i}: {lines[i - 1]}");
+                sb.AppendLine(lines[i - 1]);
             return sb.ToString();
         }
         catch (Exception ex)

@@ -50,6 +50,7 @@ public partial class App : Application
         sc.AddSingleton<ITrigramIndexService, TrigramIndexService>();
         sc.AddSingleton<ICodeRetrievalService, CodeRetrievalService>();
         sc.AddSingleton<IWorkspaceEditService, WorkspaceEditService>();
+        sc.AddSingleton<IBuildService, BuildService>();
         sc.AddSingleton<IFileWatcherService, FileWatcherService>();
         sc.AddSingleton<IChatStore, ChatStore>();
         sc.AddSingleton<IFoundryLocalService, FoundryLocalService>();

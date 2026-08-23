@@ -6,7 +6,7 @@ namespace LocalCodingIntelligence.Models;
 public class AppSettings
 {
     public string? LastRepoPath { get; set; }
-    public string SelectedModelAlias { get; set; } = "qwen2.5-coder-1.5b";
+    public string SelectedModelAlias { get; set; } = "qwen2.5-coder-7b";
     public double SplitterRatio { get; set; } = 3.0; // left : right = 3 : 1
     public int RightPaneIndex { get; set; }
     public List<string> OpenTabPaths { get; set; } = new();
@@ -23,8 +23,9 @@ public class AppSettings
 /// </summary>
 public class AppDefaults
 {
-    public string DefaultModelAlias { get; set; } = "qwen2.5-coder-1.5b";
+    public string DefaultModelAlias { get; set; } = "qwen2.5-coder-7b";
     public string PreferredDevice { get; set; } = "CPU"; // "CPU" (most reliable) or "NPU"
+    public string BuildCommand { get; set; } = ""; // optional; empty = auto-detect dotnet build
     public List<string> AlternateModelAliases { get; set; } = new();
     public long MaxFileBytes { get; set; } = 1_048_576;
     public int MaxIndexResults { get; set; } = 50;

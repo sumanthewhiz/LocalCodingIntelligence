@@ -60,6 +60,8 @@ device**:
 - **Edits are applied to disk** — when the agent changes a file, the write is atomic, the
   **trigram index updates**, and any open tab **auto-refreshes** (read-only viewer; the AI is the
   only writer).
+- **Changes are compiled & verified** — after editing code the agent runs a build, reports the
+  result, and tries to fix compile errors. The app never claims a change it didn't actually make.
 - **Per-repo chat memory** — conversation history is retained per repository and **compacted**
   automatically as it grows.
 - **On-device model management** — pick from CPU/NPU-capable models in the `Model` menu; the app
@@ -176,6 +178,7 @@ system prompt instructs the model to reply with exactly one fenced ```json objec
 | `create_file` | Create a new file. |
 | `apply_edit` | Replace a unique `oldString` with `newString`. |
 | `delete_file` | Delete a file. |
+| `build` | Compile the repository and return errors — used to verify edits. |
 | `final` | End the loop with the answer to the user. |
 
 Safety: all paths are validated to stay **inside the repo root**, ignored/binary locations are
@@ -216,8 +219,9 @@ locally.
   (default **CPU**), and **falls back to the next variant** if one fails to load — so, for
   example, a device whose NPU build is unusable transparently loads the reliable `generic-cpu`
   build.
-- **Default model:** `qwen2.5-coder-1.5b` (a small, code-focused model). Alternatives such as
-  `qwen2.5-coder-7b`, `phi-4-mini`, and `phi-3.5-mini` are offered in the `Model` menu.
+- **Default model:** `qwen2.5-coder-7b` — a capable code model, recommended for reliable agentic
+  edits. `qwen2.5-coder-1.5b` is available in the `Model` menu as a faster, lighter option for
+  questions and simple changes; `phi-4-mini` / `phi-3.5-mini` are also offered.
 - First use of a model triggers a one-time local download; subsequent loads come from cache.
 
 > To prefer the NPU (where its model build is known-good), set `"PreferredDevice": "NPU"` in
@@ -307,8 +311,9 @@ last repo, its index, chat history, and open tabs.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `DefaultModelAlias` | `qwen2.5-coder-1.5b` | Model loaded on startup. |
+| `DefaultModelAlias` | `qwen2.5-coder-7b` | Model loaded on startup. |
 | `PreferredDevice` | `CPU` | Device-variant preference: `CPU` (most reliable) or `NPU`. |
+| `BuildCommand` | `""` | Optional custom build command; empty = auto-detect `dotnet build`. |
 | `AlternateModelAliases` | list | Models shown in the `Model` menu. |
 | `MaxFileBytes` | `1048576` | Files larger than this are not indexed. |
 | `RagBudgetBytes` | `10240` | Max bytes of code context sent to the model per turn. |
