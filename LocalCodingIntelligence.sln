@@ -1,0 +1,27 @@
+﻿Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.37614.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "LocalCodingIntelligence", "LocalCodingIntelligence.csproj", "{3063C054-AD64-4D55-983F-58BA1335D935}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Debug|ARM64 = Debug|ARM64
+		Release|x64 = Release|x64
+		Release|ARM64 = Release|ARM64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Debug|x64.ActiveCfg = Debug|x64
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Debug|x64.Build.0 = Debug|x64
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Debug|ARM64.Build.0 = Debug|ARM64
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Release|x64.ActiveCfg = Release|x64
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Release|x64.Build.0 = Release|x64
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Release|ARM64.ActiveCfg = Release|ARM64
+		{3063C054-AD64-4D55-983F-58BA1335D935}.Release|ARM64.Build.0 = Release|ARM64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
