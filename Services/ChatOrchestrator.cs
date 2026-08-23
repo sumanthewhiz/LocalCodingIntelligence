@@ -14,6 +14,7 @@ public class ChatOrchestrator : IChatOrchestrator
     private readonly IWorkspaceEditService _edit;
     private readonly IBuildService _build;
     private readonly ITrigramIndexService _index;
+    private readonly ISemanticIndexService _semantic;
     private readonly IChatStore _chatStore;
     private readonly ISettingsService _settings;
     private readonly ILogger<ChatOrchestrator> _logger;
@@ -25,6 +26,7 @@ public class ChatOrchestrator : IChatOrchestrator
         IWorkspaceEditService edit,
         IBuildService build,
         ITrigramIndexService index,
+        ISemanticIndexService semantic,
         IChatStore chatStore,
         ISettingsService settings,
         ILogger<ChatOrchestrator> logger)
@@ -35,6 +37,7 @@ public class ChatOrchestrator : IChatOrchestrator
         _edit = edit;
         _build = build;
         _index = index;
+        _semantic = semantic;
         _chatStore = chatStore;
         _settings = settings;
         _logger = logger;
@@ -95,13 +98,14 @@ CRITICAL rules:
             $"Received your prompt ({CountWords(userMessage)} words)." +
             (wantsEdit ? " Looks like a change request - I'll edit files and verify the build." : " Preparing local context.")));
 
-        // Retrieve relevant code from the on-device trigram index.
-        var retrieval = _retrieval.BuildContext(userMessage, activeDocumentPath);
+        // Retrieve relevant code: hybrid lexical (trigram) + semantic (embeddings) when available.
+        var retrieval = await _retrieval.BuildContextAsync(userMessage, activeDocumentPath, ct);
+        string retrievalMode = _semantic.IsAvailable ? "Hybrid index (trigram + semantic)" : "Trigram index";
         onStep(retrieval.IncludedFiles.Count > 0
             ? new AgentStep("retrieval",
-                $"Trigram index -> pulled {retrieval.IncludedFiles.Count} relevant excerpt(s): {JoinFiles(retrieval.IncludedFiles)}")
+                $"{retrievalMode} -> pulled {retrieval.IncludedFiles.Count} relevant excerpt(s): {JoinFiles(retrieval.IncludedFiles)}")
             : new AgentStep("retrieval",
-                "Trigram index -> no direct matches; the agent will search on demand."));
+                $"{retrievalMode} -> no direct matches; the agent will search on demand."));
 
         int maxIter = _settings.Defaults.MaxAgentIterations;
         string finalAnswer = string.Empty;
@@ -369,7 +373,7 @@ CRITICAL rules:
             switch (call.Action.ToLowerInvariant())
             {
                 case "search_code":
-                    return (SearchCode(call.Query ?? string.Empty), false);
+                    return (await SearchCodeAsync(call.Query ?? string.Empty, ct), false);
                 case "list_dir":
                     return (ListDir(call.Path ?? "."), false);
                 case "read_file":
@@ -407,13 +411,51 @@ CRITICAL rules:
         }
     }
 
-    private string SearchCode(string query)
+    private async Task<string> SearchCodeAsync(string query, CancellationToken ct)
     {
-        var hits = _index.Search(query, 15);
-        if (hits.Count == 0) return "No matches found.";
+        if (string.IsNullOrWhiteSpace(query)) return "Empty query.";
+        int rrfK = Math.Max(1, _settings.Defaults.RrfK);
+
+        // Lexical (trigram) ranking.
+        var lex = _index.Search(query, 15);
+
+        // Semantic ranking (whole-query embedding), when a model is available.
+        IReadOnlyList<Models.SearchHit> sem = Array.Empty<Models.SearchHit>();
+        if (_semantic.IsAvailable)
+        {
+            try { sem = await _semantic.SearchAsync(query, _settings.Defaults.SemanticTopK, ct); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Semantic search_code failed; lexical only."); }
+        }
+
+        // Reciprocal Rank Fusion keyed by file:line, tracking which retriever(s) surfaced each.
+        var score = new Dictionary<string, double>();
+        var best = new Dictionary<string, Models.SearchHit>();
+        var src = new Dictionary<string, string>();
+
+        void Fuse(IReadOnlyList<Models.SearchHit> ranked, string tag)
+        {
+            for (int i = 0; i < ranked.Count; i++)
+            {
+                var h = ranked[i];
+                var key = $"{h.FilePath}:{h.Line}";
+                score[key] = (score.TryGetValue(key, out var s) ? s : 0) + 1.0 / (rrfK + i);
+                if (!best.ContainsKey(key)) best[key] = h;
+                src[key] = src.TryGetValue(key, out var t) && t != tag ? "both" : tag;
+            }
+        }
+        Fuse(lex, "lex");
+        Fuse(sem, "sem");
+
+        if (score.Count == 0) return "No matches found.";
+
         var sb = new StringBuilder();
-        foreach (var h in hits)
-            sb.AppendLine($"{_repo.ToRepoRelative(h.FilePath)}:{h.Line}: {Truncate(h.Snippet, 160)}");
+        if (sem.Count > 0) sb.AppendLine("(hybrid: lexical + semantic)");
+        foreach (var kv in score.OrderByDescending(k => k.Value).Take(15))
+        {
+            var h = best[kv.Key];
+            sb.AppendLine($"[{src[kv.Key]}] {_repo.ToRepoRelative(h.FilePath)}:{h.Line}: {Truncate(h.Snippet, 160)}");
+        }
         return sb.ToString();
     }
 

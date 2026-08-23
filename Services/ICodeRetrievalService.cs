@@ -9,8 +9,10 @@ public record RetrievalResult(string Context, IReadOnlyList<string> IncludedFile
 public interface ICodeRetrievalService
 {
     /// <summary>
-    /// Turns a user prompt (and optionally the active document path) into a budgeted
-    /// context block of relevant code excerpts from the repo, plus the files pulled in.
+    /// Turns a user prompt (and optionally the active document path) into a budgeted context block
+    /// of relevant code excerpts, fusing lexical (trigram) and semantic (embedding) retrieval via
+    /// Reciprocal Rank Fusion. Returns the context plus the files/excerpts that were included.
     /// </summary>
-    RetrievalResult BuildContext(string userPrompt, string? activeDocumentPath);
+    Task<RetrievalResult> BuildContextAsync(string userPrompt, string? activeDocumentPath,
+        CancellationToken ct);
 }

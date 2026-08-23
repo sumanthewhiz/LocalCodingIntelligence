@@ -41,7 +41,10 @@ device**:
   egress is Foundry Local's one-time model/execution-provider download.
 - **CPU/NPU only.** It deliberately targets execution providers that run on **NPU or CPU**
   (never a GPU-exclusive path), so it works on ordinary laptops and Copilot+ PCs.
-- **Repo-aware.** A trigram index and retrieval layer ground the model in *your* codebase.
+- **Repo-aware, hybrid retrieval** — a **trigram (lexical) index** and a **semantic (embedding)
+  index** are fused so the agent finds code both by exact identifiers and by concept/meaning. The
+  semantic index is built once per project and updated incrementally (never fully rebuilt on
+  startup).
 - **Transparent.** The chat shows the actual step-by-step workflow (prompt → retrieval →
   model → tools → answer) so you can see *how* an answer was produced.
 
@@ -110,9 +113,10 @@ Assistant  ->  "The ChatOrchestrator class coordinates ..."   (the answer)
 Step by step:
 
 1. **Prompt.** Your message is received; a workflow step is emitted.
-2. **Retrieve.** `CodeRetrievalService` queries the **trigram index** (plus the active document
-   and any `@file` mentions) to assemble a budgeted context block, and reports which excerpts it
-   pulled in.
+2. **Retrieve.** `CodeRetrievalService` runs **hybrid retrieval** — the lexical **trigram index**
+   plus the **semantic embedding index** — fuses them with Reciprocal Rank Fusion (plus the active
+   document and any `@file` mentions), assembles a budgeted context block, and reports which
+   excerpts it pulled in.
 3. **Reason.** The prompt + retrieved context + compacted history are sent to the local model
    through `FoundryLocalService`.
 4. **Act (optional).** The model replies with a single JSON action. If it's a **tool** call
@@ -148,14 +152,16 @@ indexing, and file I/O run off the UI thread and marshal back through the dispat
 
 | Service | Responsibility |
 |---|---|
-| `FoundryLocalService` | Initializes Foundry Local, lists CPU/NPU model variants, loads a model (with device-preference + fallback), streams chat completions. |
+| `FoundryLocalService` | Initializes Foundry Local, lists CPU/NPU model variants, loads the chat model (device-preference + fallback) and the embedding model, streams chat completions, produces embeddings. |
 | `RepositoryService` | Opens a repo, computes a stable `RepoId`, enumerates files, applies ignore globs, path-safety checks. |
-| `TrigramIndexService` | Builds/persists/incrementally-updates the trigram inverted index; answers searches. |
-| `CodeRetrievalService` | Turns a prompt into a budgeted RAG context block and reports the excerpts pulled. |
-| `ChatOrchestrator` | The agentic ReAct loop: prompt → retrieval → model → tools → answer; emits workflow steps. |
+| `TrigramIndexService` | Builds/persists/incrementally-updates the lexical trigram inverted index; answers substring searches. |
+| `SemanticIndexService` | Chunks + embeds files into vectors; persists/incrementally-updates them; answers cosine-similarity (concept) searches. |
+| `CodeRetrievalService` | Fuses trigram + semantic results (RRF) into a budgeted RAG context block and reports the excerpts pulled. |
+| `ChatOrchestrator` | The agentic ReAct loop: prompt → hybrid retrieval → model → tools (incl. `search_code`, `build`) → answer; emits workflow steps. |
 | `WorkspaceEditService` | Applies agent edits to disk atomically (write/create/apply-edit/delete) with repo path guards; raises change events. |
+| `BuildService` | Compiles the repo (`dotnet build` or a custom command) so edits are verified. |
 | `ChatStore` | Loads/saves per-repo chat sessions (history + rolling summary). |
-| `FileWatcherService` | Watches the repo; debounced events drive tab refresh + index updates. |
+| `FileWatcherService` | Watches the repo; debounced events drive tab refresh + both indexes' updates. |
 | `SettingsService` | Loads `appsettings.json` defaults and user `settings.json`; owns app-data paths. |
 
 **Process model**: everything is in-process. The AI viewer is read-only; the **agent** is the
@@ -187,23 +193,59 @@ refused, and the loop is bounded by `MaxAgentIterations`. Every edit is written 
 
 ---
 
-## Trigram index & retrieval
+## Retrieval: hybrid trigram + semantic index
 
-Retrieval is powered by a persistent **trigram inverted index** (the classic Russ Cox /
-Google Code Search approach):
+Retrieval combines two complementary local indexes and fuses them, giving higher-relevance
+results than either alone:
 
+### Lexical — trigram inverted index
+A persistent **trigram inverted index** (the classic Russ Cox / Google Code Search approach):
 - Each indexed file contributes the set of its 3-character substrings (case-folded); the index
   maps **trigram → file ids**.
 - A query is decomposed into trigrams; candidate files are the **intersection** of their posting
   lists, then ranked by exact/positional match.
 - **Binary files** and files above `MaxFileBytes` are skipped, along with ignore globs
   (`.git`, `node_modules`, `bin`, `obj`, …).
-- The index is **persisted per repo** (`index.json`) and **incrementally updated** whenever files
-  change — whether edited by you outside the app or by the agent — via `FileSystemWatcher`.
+- Persisted per repo (`index.json`) and **incrementally updated** whenever files change.
 
-`CodeRetrievalService` layers prompt-driven retrieval on top: it prioritizes the **active
-document**, honors explicit `@path` mentions, then adds trigram hits for salient identifiers,
-all within a configurable byte budget.
+Trigram is exact/lexical: great for known identifiers, but it can't match by meaning
+("authenticate a user" won't find `CheckSecret`/`GrantSession`).
+
+### Semantic — embedding index
+A persistent **semantic index** backed by a local, code-capable embedding model
+(**`qwen3-embedding-0.6b`** via Foundry Local, CPU, 1024-dim):
+- Each file is split into overlapping **line-window chunks**; each chunk is embedded once into an
+  L2-normalized vector (`SemanticIndexService`).
+- A query is embedded (with a short retrieval instruction that Qwen3-Embedding uses) and compared
+  by **cosine similarity** (= dot product for unit vectors) to return the most *conceptually*
+  similar chunks — even when they share no words with the query.
+- Persisted per repo (`semantic.bin`) and updated incrementally (see below).
+- Runs entirely on-device; the embedding model loads **concurrently** with the chat model.
+
+### Incremental indexing (build once, then only the delta)
+Embedding is the expensive step, so the semantic index is built **once per project** and then kept
+up to date incrementally — it is **never** fully rebuilt on startup:
+- The index stores a per-file fingerprint (**last-write time + size + content hash**). A persistent
+  **project registry** (`projects.json`) records each opened project's path, semantic status,
+  embedding model, chunk/file counts, and first-indexed / last-opened / last-closed timestamps.
+- On open, `ReconcileAsync` compares the current repo against the stored fingerprints and embeds
+  **only new or timestamp-changed files**, drops deleted files, and leaves unchanged files
+  untouched (a stat-only scan — no re-reading unchanged files). A brand-new project reconciles
+  into a full first build.
+- **Session edits** (files changed by prompts) update the index immediately.
+- The build is **resumable**: progress is checkpointed to disk periodically, so an interrupted
+  first build continues from where it left off on the next open instead of starting over.
+- The embedding model is CPU-only in the Foundry catalog (no NPU variant is offered), so speed is
+  addressed by this incremental design, batching, and a `SemanticMaxChunks` cap rather than by a
+  model swap.
+
+### Fusion (Reciprocal Rank Fusion)
+Both the `search_code` tool and the up-front RAG context builder (`CodeRetrievalService`) run the
+lexical and semantic retrievers and merge their rankings with **Reciprocal Rank Fusion**
+(`score = Σ 1 / (RrfK + rank)`), keyed by file/line. `search_code` tags each result `[lex]`,
+`[sem]`, or `[both]`. If no embedding model is available, retrieval **degrades gracefully to
+trigram-only** with no error. `CodeRetrievalService` still prioritizes the **active document** and
+explicit `@path` mentions first, within a configurable byte budget.
 
 ---
 
@@ -219,9 +261,13 @@ locally.
   (default **CPU**), and **falls back to the next variant** if one fails to load — so, for
   example, a device whose NPU build is unusable transparently loads the reliable `generic-cpu`
   build.
-- **Default model:** `qwen2.5-coder-7b` — a capable code model, recommended for reliable agentic
-  edits. `qwen2.5-coder-1.5b` is available in the `Model` menu as a faster, lighter option for
-  questions and simple changes; `phi-4-mini` / `phi-3.5-mini` are also offered.
+- **Default chat model:** `qwen2.5-coder-7b` — a capable code model, recommended for reliable
+  agentic edits. `qwen2.5-coder-1.5b` is available in the `Model` menu as a faster, lighter option;
+  `phi-4-mini` / `phi-3.5-mini` are also offered.
+- **Embedding model:** `qwen3-embedding-0.6b` (task `embeddings`, CPU, 1024-dim) powers the
+  semantic index. It loads concurrently with the chat model and is served through the same
+  Foundry Local CPU/NPU machinery. Configurable via `EmbeddingModelAlias`; set `SemanticEnabled`
+  to `false` to disable semantic search entirely (falls back to trigram-only).
 - First use of a model triggers a one-time local download; subsequent loads come from cache.
 
 > To prefer the NPU (where its model build is known-good), set `"PreferredDevice": "NPU"` in
@@ -246,7 +292,7 @@ locally.
 
 - **Runtime:** .NET 8.0, WPF (Windows desktop), target `net8.0-windows10.0.19041.0`, platforms
   **x64 + ARM64**, unpackaged (`WindowsPackageType=None`).
-- **AI:** `Microsoft.AI.Foundry.Local.WinML` (on-device inference), `OpenAI` (chat client types).
+- **AI:** `Microsoft.AI.Foundry.Local.WinML` (on-device chat **and embeddings**), `OpenAI` (client types).
 - **MVVM:** `CommunityToolkit.Mvvm` (`ObservableProperty`, `RelayCommand`,
   `NotifyCanExecuteChangedFor`).
 - **Code viewer:** `AvalonEdit` (read-only, syntax highlighting, line numbers).
@@ -311,7 +357,14 @@ last repo, its index, chat history, and open tabs.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `DefaultModelAlias` | `qwen2.5-coder-7b` | Model loaded on startup. |
+| `DefaultModelAlias` | `qwen2.5-coder-7b` | Chat model loaded on startup. |
+| `EmbeddingModelAlias` | `qwen3-embedding-0.6b` | Local embedding model for the semantic index. |
+| `SemanticEnabled` | `true` | Enable the semantic index + hybrid fusion (false = trigram-only). |
+| `SemanticMaxChunks` | `4000` | Cap on embedded chunks per repo (bounds build time/memory). |
+| `SemanticChunkLines` / `SemanticChunkOverlap` | `40` / `8` | Chunk window size and overlap (lines). |
+| `SemanticTopK` | `12` | Semantic candidates fused per query. |
+| `SemanticEmbedBatch` | `32` | Chunks embedded per model call (throughput). |
+| `RrfK` | `60` | Reciprocal Rank Fusion constant. |
 | `PreferredDevice` | `CPU` | Device-variant preference: `CPU` (most reliable) or `NPU`. |
 | `BuildCommand` | `""` | Optional custom build command; empty = auto-detect `dotnet build`. |
 | `AlternateModelAliases` | list | Models shown in the `Model` menu. |
@@ -333,9 +386,11 @@ All under `%LOCALAPPDATA%\LocalCodingIntelligence\`:
 
 ```
 settings.json                      global user settings
+projects.json                      per-project registry: semantic status, timestamps, counts
 logs/app-YYYYMMDD.log              local rolling log (no telemetry)
 repos/<repoId>/
-  ├─ index.json                    persisted trigram index for that repo
+  ├─ index.json                    persisted trigram (lexical) index for that repo
+  ├─ semantic.bin                  persisted embedding index + per-file fingerprints
   └─ chat.json                     that repo's chat history + rolling summary
 ```
 

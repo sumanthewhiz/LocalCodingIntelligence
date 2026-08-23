@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using LocalCodingIntelligence.Models;
 using Microsoft.Extensions.Logging;
 
 namespace LocalCodingIntelligence.Services;
@@ -7,6 +8,7 @@ namespace LocalCodingIntelligence.Services;
 public class CodeRetrievalService : ICodeRetrievalService
 {
     private readonly ITrigramIndexService _index;
+    private readonly ISemanticIndexService _semantic;
     private readonly IRepositoryService _repo;
     private readonly ISettingsService _settings;
     private readonly ILogger<CodeRetrievalService> _logger;
@@ -14,16 +16,18 @@ public class CodeRetrievalService : ICodeRetrievalService
     private static readonly Regex IdentifierRegex =
         new(@"[A-Za-z_][A-Za-z0-9_]{2,}", RegexOptions.Compiled);
 
-    public CodeRetrievalService(ITrigramIndexService index, IRepositoryService repo,
-        ISettingsService settings, ILogger<CodeRetrievalService> logger)
+    public CodeRetrievalService(ITrigramIndexService index, ISemanticIndexService semantic,
+        IRepositoryService repo, ISettingsService settings, ILogger<CodeRetrievalService> logger)
     {
         _index = index;
+        _semantic = semantic;
         _repo = repo;
         _settings = settings;
         _logger = logger;
     }
 
-    public RetrievalResult BuildContext(string userPrompt, string? activeDocumentPath)
+    public async Task<RetrievalResult> BuildContextAsync(string userPrompt, string? activeDocumentPath,
+        CancellationToken ct)
     {
         if (_repo.Current is null) return new RetrievalResult(string.Empty, Array.Empty<string>());
 
@@ -44,22 +48,71 @@ public class CodeRetrievalService : ICodeRetrievalService
                 AppendFileExcerpt(sb, mentioned, included, order, ref budget, maxBytes: 4096);
         }
 
-        // 3. Trigram search on candidate identifiers / phrases.
-        var terms = ExtractTerms(userPrompt);
-        foreach (var term in terms)
+        // 3. Hybrid retrieval: fuse lexical (trigram) + semantic (embeddings) via RRF.
+        var fused = await FusedHitsAsync(userPrompt, ct);
+        foreach (var hit in fused)
         {
             if (budget <= 0) break;
-            var hits = _index.Search(term, 5);
-            foreach (var hit in hits)
-            {
-                if (budget <= 0) break;
-                if (included.Contains(hit.FilePath)) continue;
-                AppendSnippet(sb, hit.FilePath, hit.Line, included, order, ref budget);
-            }
+            if (included.Contains(hit.FilePath)) continue;
+            AppendSnippet(sb, hit.FilePath, hit.Line, included, order, ref budget);
         }
 
         var context = sb.Length == 0 ? string.Empty : "Relevant repository context:\n" + sb;
         return new RetrievalResult(context, order);
+    }
+
+    /// <summary>
+    /// Reciprocal Rank Fusion of trigram (per prompt identifier) and semantic (whole prompt)
+    /// rankings, keyed by file. Returns fused hits best-first.
+    /// </summary>
+    private async Task<List<SearchHit>> FusedHitsAsync(string userPrompt, CancellationToken ct)
+    {
+        int rrfK = Math.Max(1, _settings.Defaults.RrfK);
+        var scores = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var repr = new Dictionary<string, SearchHit>(StringComparer.OrdinalIgnoreCase);
+
+        void Fuse(IReadOnlyList<Models.SearchHit> ranked)
+        {
+            for (int rank = 0; rank < ranked.Count; rank++)
+            {
+                var h = ranked[rank];
+                var key = h.FilePath;
+                scores.TryGetValue(key, out var s);
+                scores[key] = s + 1.0 / (rrfK + rank);
+                if (!repr.ContainsKey(key)) repr[key] = h; // first (best) occurrence as representative
+            }
+        }
+
+        // Lexical: run each salient identifier, keep best-ranked file order.
+        var lexical = new List<Models.SearchHit>();
+        var seenLex = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var term in ExtractTerms(userPrompt))
+        {
+            foreach (var h in _index.Search(term, 5))
+                if (seenLex.Add(h.FilePath)) lexical.Add(h);
+        }
+        Fuse(lexical);
+
+        // Semantic: embed the whole prompt, top-K chunks (deduped to best per file).
+        if (_semantic.IsAvailable)
+        {
+            try
+            {
+                var sem = await _semantic.SearchAsync(userPrompt, _settings.Defaults.SemanticTopK, ct);
+                var perFile = new List<Models.SearchHit>();
+                var seenSem = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var h in sem)
+                    if (seenSem.Add(h.FilePath)) perFile.Add(h);
+                Fuse(perFile);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { _logger.LogWarning(ex, "Semantic retrieval failed; using lexical only."); }
+        }
+
+        return scores
+            .OrderByDescending(kv => kv.Value)
+            .Select(kv => repr[kv.Key])
+            .ToList();
     }
 
     private IEnumerable<string> ExtractTerms(string prompt)

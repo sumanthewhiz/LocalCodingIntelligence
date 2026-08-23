@@ -24,6 +24,16 @@ public class AppSettings
 public class AppDefaults
 {
     public string DefaultModelAlias { get; set; } = "qwen2.5-coder-7b";
+    public string EmbeddingModelAlias { get; set; } = "qwen3-embedding-0.6b";
+    public bool SemanticEnabled { get; set; } = true;
+    public int SemanticMaxChunks { get; set; } = 4000;
+    public int SemanticChunkLines { get; set; } = 40;
+    public int SemanticChunkOverlap { get; set; } = 8;
+    public int SemanticTopK { get; set; } = 12;
+    public int SemanticEmbedBatch { get; set; } = 32;
+    public int RrfK { get; set; } = 60; // Reciprocal Rank Fusion constant
+    public string SemanticQueryInstruction { get; set; } =
+        "Given a code search query, retrieve relevant code snippets";
     public string PreferredDevice { get; set; } = "CPU"; // "CPU" (most reliable) or "NPU"
     public string BuildCommand { get; set; } = ""; // optional; empty = auto-detect dotnet build
     public List<string> AlternateModelAliases { get; set; } = new();

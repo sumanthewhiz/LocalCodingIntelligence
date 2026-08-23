@@ -25,6 +25,8 @@ public partial class MainViewModel : ObservableObject
 {
     private readonly IRepositoryService _repo;
     private readonly ITrigramIndexService _index;
+    private readonly ISemanticIndexService _semantic;
+    private readonly IProjectRegistryService _registry;
     private readonly IChatStore _chatStore;
     private readonly ISettingsService _settings;
     private readonly IFileWatcherService _watcher;
@@ -34,6 +36,9 @@ public partial class MainViewModel : ObservableObject
 
     public ExplorerViewModel Explorer { get; }
     public ChatViewModel Chat { get; }
+
+    private readonly SemaphoreSlim _semanticBuildGate = new(1, 1);
+    private bool _shutdownDone;
 
     public ObservableCollection<DocumentViewModel> OpenDocuments { get; } = new();
     public ObservableCollection<ModelMenuItem> Models { get; } = new();
@@ -51,6 +56,8 @@ public partial class MainViewModel : ObservableObject
     public MainViewModel(
         IRepositoryService repo,
         ITrigramIndexService index,
+        ISemanticIndexService semantic,
+        IProjectRegistryService registry,
         IChatStore chatStore,
         ISettingsService settings,
         IFileWatcherService watcher,
@@ -62,6 +69,8 @@ public partial class MainViewModel : ObservableObject
     {
         _repo = repo;
         _index = index;
+        _semantic = semantic;
+        _registry = registry;
         _chatStore = chatStore;
         _settings = settings;
         _watcher = watcher;
@@ -127,6 +136,18 @@ public partial class MainViewModel : ObservableObject
                 await LoadModelAsync(alias);
             else if (_foundry.AvailableModels.Count > 0)
                 await LoadModelAsync(_foundry.AvailableModels[0].Alias);
+
+            // Load the local embedding model for semantic retrieval (CPU/NPU, additive).
+            if (_settings.Defaults.SemanticEnabled)
+            {
+                var embStatus = new Progress<string>(s => Dispatch(() => StatusText = s));
+                await _foundry.InitializeEmbeddingsAsync(
+                    _settings.Defaults.EmbeddingModelAlias, embStatus, CancellationToken.None);
+
+                // If a repo is already open, build its semantic index now that embeddings exist.
+                if (_foundry.EmbeddingReady && _repo.Current is not null)
+                    await BuildSemanticAsync(_repo.Current.RepoId);
+            }
         }
     }
 
@@ -184,6 +205,7 @@ public partial class MainViewModel : ObservableObject
 
             _repo.Open(path);
             var repoId = _repo.Current!.RepoId;
+            _registry.OpenProject(repoId, _repo.Current.RootPath);
 
             HasRepository = true;
             StatusText = $"Loading {path}...";
@@ -192,9 +214,12 @@ public partial class MainViewModel : ObservableObject
             await _chatStore.LoadAsync(repoId);
             Chat.LoadFromStore();
 
-            // Index: load persisted then verify/rebuild in background.
+            // Indexes: load persisted, then reconcile the delta in the background (no full rebuild
+            // unless this is the first time the project is indexed).
             await _index.LoadAsync(repoId);
+            await _semantic.LoadAsync(repoId);
             _ = Task.Run(() => BuildIndexAsync(repoId));
+            _ = Task.Run(() => BuildSemanticAsync(repoId));
 
             _watcher.Start(path);
 
@@ -245,13 +270,66 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    private async Task BuildSemanticAsync(string repoId)
+    {
+        if (!_settings.Defaults.SemanticEnabled || !_semantic.IsAvailable) return;
+        if (!await _semanticBuildGate.WaitAsync(0)) return; // a build is already running
+        try
+        {
+            bool firstBuild = !_semantic.HasPersistedIndex;
+            var rec = _registry.Get(repoId) ?? new ProjectRecord { RepoId = repoId, Path = _repo.Current!.RootPath };
+            rec.SemanticStatus = SemanticStatus.Indexing;
+            rec.EmbeddingModel = _foundry.EmbeddingModelLabel;
+            if (firstBuild) rec.FirstIndexedUtc ??= DateTime.UtcNow;
+            _registry.Update(rec);
+
+            Dispatch(() =>
+            {
+                IsProgressVisible = firstBuild;
+                StatusText = firstBuild ? "Building semantic index (first time)..." : "Updating semantic index...";
+            });
+
+            var progress = new Progress<double>(p => Dispatch(() => ProgressValue = p));
+            // Reconcile embeds only new/changed files; a fresh index reconciles into a full build.
+            await _semantic.ReconcileAsync(repoId, _repo.Current!.RootPath, progress, CancellationToken.None);
+
+            rec.SemanticStatus = SemanticStatus.Indexed;
+            rec.ChunkCount = _semantic.ChunkCount;
+            rec.IndexedFileCount = _semantic.IndexedFileCount;
+            rec.LastIndexedUtc = DateTime.UtcNow;
+            _registry.Update(rec);
+
+            Dispatch(() => StatusText = firstBuild
+                ? $"Semantic index ready ({_semantic.ChunkCount} chunks). {_foundry.EmbeddingModelLabel}"
+                : $"Semantic index up to date ({_semantic.ChunkCount} chunks).");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Semantic indexing failed.");
+        }
+        finally
+        {
+            _semanticBuildGate.Release();
+            Dispatch(() => { IsProgressVisible = false; ProgressValue = 0; });
+        }
+    }
+
     [RelayCommand]
     private void CloseRepository()
     {
         PersistOpenTabs();
         _watcher.Stop();
+        var closing = _repo.Current;
+        if (closing is not null)
+        {
+            // Persist the current index state and record the close before tearing down.
+            try { _semantic.SaveAsync(closing.RepoId).GetAwaiter().GetResult(); } catch { }
+            try { _index.SaveAsync(closing.RepoId).GetAwaiter().GetResult(); } catch { }
+            _registry.CloseProject(closing.RepoId);
+        }
         _repo.Close();
         _index.Clear();
+        _semantic.Clear();
         _chatStore.Clear();
         OpenDocuments.Clear();
         ActiveDocument = null;
@@ -264,7 +342,7 @@ public partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void Exit() => Application.Current.Shutdown();
+    private void Exit() => Application.Current.MainWindow?.Close();
 
     public void OpenFile(string fullPath)
     {
@@ -300,7 +378,11 @@ public partial class MainViewModel : ObservableObject
             ActiveDocument = OpenDocuments.LastOrDefault();
     }
 
-    private void OnAppEdit(string fullPath) => Dispatch(() => ReloadIfOpen(fullPath));
+    private void OnAppEdit(string fullPath) => Dispatch(() =>
+    {
+        ReloadIfOpen(fullPath);
+        _ = _semantic.UpdateFileAsync(fullPath);
+    });
 
     private void OnFileChanged(FileChangeEvent e)
     {
@@ -311,18 +393,26 @@ public partial class MainViewModel : ObservableObject
                 case FileChangeKind.Changed:
                     ReloadIfOpen(e.FullPath);
                     _ = _index.UpdateFileAsync(e.FullPath);
+                    _ = _semantic.UpdateFileAsync(e.FullPath);
                     break;
                 case FileChangeKind.Created:
                     _ = _index.UpdateFileAsync(e.FullPath);
+                    _ = _semantic.UpdateFileAsync(e.FullPath);
                     Explorer.Refresh();
                     break;
                 case FileChangeKind.Deleted:
                     _ = _index.RemoveFileAsync(e.FullPath);
+                    _ = _semantic.RemoveFileAsync(e.FullPath);
                     Explorer.Refresh();
                     break;
                 case FileChangeKind.Renamed:
-                    if (e.OldFullPath is not null) _ = _index.RemoveFileAsync(e.OldFullPath);
+                    if (e.OldFullPath is not null)
+                    {
+                        _ = _index.RemoveFileAsync(e.OldFullPath);
+                        _ = _semantic.RemoveFileAsync(e.OldFullPath);
+                    }
                     _ = _index.UpdateFileAsync(e.FullPath);
+                    _ = _semantic.UpdateFileAsync(e.FullPath);
                     Explorer.Refresh();
                     break;
             }
@@ -354,14 +444,17 @@ public partial class MainViewModel : ObservableObject
 
     public async Task ShutdownAsync()
     {
+        if (_shutdownDone) return;
+        _shutdownDone = true;
         try
         {
-            PersistOpenTabs();
             _settings.Save();
             if (_repo.Current is not null)
             {
                 await _index.SaveAsync(_repo.Current.RepoId);
+                await _semantic.SaveAsync(_repo.Current.RepoId);
                 await _chatStore.SaveAsync(_repo.Current.RepoId);
+                _registry.CloseProject(_repo.Current.RepoId);
             }
             _watcher.Stop();
             await _foundry.UnloadAsync();
@@ -371,6 +464,9 @@ public partial class MainViewModel : ObservableObject
             _logger.LogError(ex, "Shutdown persistence failed.");
         }
     }
+
+    /// <summary>UI-thread state capture that must run before the (background) persistence.</summary>
+    public void PrepareShutdownOnUi() => PersistOpenTabs();
 
     partial void OnRightPaneIndexChanged(int value)
     {

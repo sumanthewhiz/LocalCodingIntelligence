@@ -19,13 +19,20 @@ public class FoundryLocalService : IFoundryLocalService
     private ICatalog? _catalog;
     private IModel? _loadedModel;
     private OpenAIChatClient? _chatClient;
+    private IModel? _embeddingModel;
+    private OpenAIEmbeddingClient? _embeddingClient;
     private readonly List<ModelDescriptor> _models = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _embedGate = new(1, 1);
 
     public IReadOnlyList<ModelDescriptor> AvailableModels => _models;
     public ModelDescriptor? ActiveModel { get; private set; }
     public string DeviceLabel { get; private set; } = "Not initialized";
     public bool IsReady { get; private set; }
+
+    public bool EmbeddingReady { get; private set; }
+    public int EmbeddingDimension { get; private set; }
+    public string EmbeddingModelLabel { get; private set; } = "None";
 
     public FoundryLocalService(ISettingsService settings, ILogger<FoundryLocalService> logger)
     {
@@ -304,6 +311,121 @@ public class FoundryLocalService : IFoundryLocalService
         _ => "user"
     };
 
+    // ---- Embeddings ----
+
+    public async Task InitializeEmbeddingsAsync(string alias, IProgress<string>? status, CancellationToken ct)
+    {
+        if (EmbeddingReady) return;
+        if (!IsReady || _catalog is null)
+        {
+            _logger.LogInformation("Embeddings: Foundry not ready; skipping.");
+            return;
+        }
+
+        await _embedGate.WaitAsync(ct);
+        try
+        {
+            if (EmbeddingReady) return;
+
+            status?.Report($"Loading embedding model {alias}...");
+            var model = await _catalog.GetModelAsync(alias, ct);
+            if (model is null)
+            {
+                _logger.LogWarning("Embedding model '{Alias}' not found in catalog; semantic search disabled.", alias);
+                return;
+            }
+
+            // Reuse the CPU/NPU variant preference (never GPU-only).
+            var candidates = OrderVariantsByPreference(model);
+            Exception? last = null;
+            foreach (var variant in candidates.Count > 0 ? candidates : new List<IModel> { model })
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (candidates.Count > 0) model.SelectVariant(variant);
+                    await model.DownloadAsync(_ => { }, ct);
+                    await model.LoadAsync(ct);
+                    _embeddingClient = await model.GetEmbeddingClientAsync(ct);
+                    _embeddingModel = model;
+
+                    // Probe once to discover the vector dimension.
+                    var probe = await EmbedRawAsync(new[] { "dimension probe" }, ct);
+                    EmbeddingDimension = probe.Count > 0 ? probe[0].Length : 0;
+                    if (EmbeddingDimension == 0)
+                        throw new InvalidOperationException("Embedding probe returned an empty vector.");
+
+                    var dev = candidates.Count > 0 ? DeviceOf(variant).ToString().ToUpperInvariant() : DeviceLabel;
+                    EmbeddingModelLabel = $"{alias} ({dev}, {EmbeddingDimension}d)";
+                    EmbeddingReady = true;
+                    status?.Report($"Embedding model ready: {EmbeddingModelLabel}.");
+                    _logger.LogInformation("Embedding model loaded: {Label}", EmbeddingModelLabel);
+                    return;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    last = ex;
+                    _logger.LogWarning(ex, "Embedding variant failed; trying next.");
+                }
+            }
+            _logger.LogWarning(last, "Could not load embedding model '{Alias}'; semantic search disabled.", alias);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Embedding initialization failed; semantic search disabled.");
+        }
+        finally
+        {
+            _embedGate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<float[]>> EmbedAsync(IReadOnlyList<string> texts, CancellationToken ct)
+    {
+        if (!EmbeddingReady || _embeddingClient is null || texts.Count == 0)
+            return Array.Empty<float[]>();
+        var raw = await EmbedRawAsync(texts, ct);
+        // L2-normalize so cosine similarity == dot product.
+        foreach (var v in raw) Normalize(v);
+        return raw;
+    }
+
+    private async Task<IReadOnlyList<float[]>> EmbedRawAsync(IReadOnlyList<string> texts, CancellationToken ct)
+    {
+        var client = _embeddingClient
+            ?? throw new InvalidOperationException("Embedding model is not loaded.");
+        var resp = await client.GenerateEmbeddingsAsync(texts, ct);
+        if (resp is null || resp.Successful != true || resp.Data is null)
+            throw new InvalidOperationException(
+                "Embedding request failed: " + (resp?.Error?.Message ?? "unknown error"));
+
+        // Preserve input order via Index.
+        var byIndex = new float[texts.Count][];
+        int fallback = 0;
+        foreach (var d in resp.Data)
+        {
+            int idx = d.Index ?? fallback;
+            if (idx < 0 || idx >= byIndex.Length) idx = Math.Min(fallback, byIndex.Length - 1);
+            var vec = new float[d.Embedding.Count];
+            for (int i = 0; i < vec.Length; i++) vec[i] = (float)d.Embedding[i];
+            byIndex[idx] = vec;
+            fallback++;
+        }
+        for (int i = 0; i < byIndex.Length; i++) byIndex[i] ??= Array.Empty<float>();
+        return byIndex;
+    }
+
+    private static void Normalize(float[] v)
+    {
+        double sum = 0;
+        for (int i = 0; i < v.Length; i++) sum += (double)v[i] * v[i];
+        if (sum <= 0) return;
+        float inv = (float)(1.0 / Math.Sqrt(sum));
+        for (int i = 0; i < v.Length; i++) v[i] *= inv;
+    }
+
     public async Task UnloadAsync()
     {
         await _gate.WaitAsync();
@@ -320,6 +442,22 @@ public class FoundryLocalService : IFoundryLocalService
         finally
         {
             _gate.Release();
+        }
+
+        await _embedGate.WaitAsync();
+        try
+        {
+            if (_embeddingModel is not null)
+            {
+                try { await _embeddingModel.UnloadAsync(); } catch { }
+                _embeddingModel = null;
+                _embeddingClient = null;
+                EmbeddingReady = false;
+            }
+        }
+        finally
+        {
+            _embedGate.Release();
         }
     }
 }
