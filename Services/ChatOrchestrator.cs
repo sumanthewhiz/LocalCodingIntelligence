@@ -409,12 +409,33 @@ CRITICAL rules:
 
     private string SearchCode(string query)
     {
-        var hits = _index.Search(query, 15);
+        var hits = _index.Search(query, 25);
         if (hits.Count == 0) return "No matches found.";
         var sb = new StringBuilder();
+        int shown = 0;
         foreach (var h in hits)
+        {
+            // Skip low-signal config/metadata files (e.g. .gitignore) unless the query names one.
+            if (IsLowSignalFile(h.FilePath) &&
+                !query.Contains(Path.GetFileName(h.FilePath), StringComparison.OrdinalIgnoreCase))
+                continue;
             sb.AppendLine($"{_repo.ToRepoRelative(h.FilePath)}:{h.Line}: {Truncate(h.Snippet, 160)}");
-        return sb.ToString();
+            if (++shown >= 15) break;
+        }
+        return sb.Length == 0 ? "No relevant matches found." : sb.ToString();
+    }
+
+    private static readonly HashSet<string> LowSignalNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig", ".gitkeep",
+        ".dockerignore", ".npmignore", ".prettierignore", "license", "license.txt",
+        "license.md", "copying", "notice", ".ds_store", "thumbs.db"
+    };
+
+    private static bool IsLowSignalFile(string path)
+    {
+        if (LowSignalNames.Contains(Path.GetFileName(path))) return true;
+        return Path.GetExtension(path).Equals(".lock", StringComparison.OrdinalIgnoreCase);
     }
 
     private string ListDir(string path)
