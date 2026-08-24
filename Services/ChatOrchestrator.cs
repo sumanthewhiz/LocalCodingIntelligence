@@ -541,12 +541,31 @@ CRITICAL rules:
 
         var sb = new StringBuilder();
         if (sem.Count > 0) sb.AppendLine("(hybrid: lexical + semantic)");
-        foreach (var kv in score.OrderByDescending(k => k.Value).Take(15))
+        int shown = 0;
+        foreach (var kv in score.OrderByDescending(k => k.Value))
         {
             var h = best[kv.Key];
+            // Skip low-signal config/metadata files (e.g. .gitignore) unless the query names one.
+            if (IsLowSignalFile(h.FilePath) &&
+                !query.Contains(Path.GetFileName(h.FilePath), StringComparison.OrdinalIgnoreCase))
+                continue;
             sb.AppendLine($"[{src[kv.Key]}] {_repo.ToRepoRelative(h.FilePath)}:{h.Line}: {Truncate(h.Snippet, 160)}");
+            if (++shown >= 15) break;
         }
-        return sb.ToString();
+        return shown == 0 ? "No relevant matches found." : sb.ToString();
+    }
+
+    private static readonly HashSet<string> LowSignalNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig", ".gitkeep",
+        ".dockerignore", ".npmignore", ".prettierignore", "license", "license.txt",
+        "license.md", "copying", "notice", ".ds_store", "thumbs.db"
+    };
+
+    private static bool IsLowSignalFile(string path)
+    {
+        if (LowSignalNames.Contains(Path.GetFileName(path))) return true;
+        return Path.GetExtension(path).Equals(".lock", StringComparison.OrdinalIgnoreCase);
     }
 
     private string ListDir(string path)

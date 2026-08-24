@@ -48,17 +48,106 @@ public class CodeRetrievalService : ICodeRetrievalService
                 AppendFileExcerpt(sb, mentioned, included, order, ref budget, maxBytes: 4096);
         }
 
-        // 3. Hybrid retrieval: fuse lexical (trigram) + semantic (embeddings) via RRF.
+        // 3. Overview/"what is this project" queries: keyword/semantic search can still miss the
+        //    high-level intent, so seed the README and the main entry-point source directly.
+        if (IsOverviewQuery(userPrompt))
+        {
+            foreach (var path in OverviewSeedFiles())
+            {
+                if (budget <= 0) break;
+                AppendFileExcerpt(sb, path, included, order, ref budget, maxBytes: Math.Min(budget, 6000));
+            }
+        }
+
+        // 4. Hybrid retrieval: fuse lexical (trigram) + semantic (embeddings) via RRF.
+        //    Skip low-signal config/dotfiles (e.g. .gitignore) that pollute overview answers.
         var fused = await FusedHitsAsync(userPrompt, ct);
         foreach (var hit in fused)
         {
             if (budget <= 0) break;
             if (included.Contains(hit.FilePath)) continue;
+            if (IsLowSignalFile(hit.FilePath)) continue;
             AppendSnippet(sb, hit.FilePath, hit.Line, included, order, ref budget);
         }
 
         var context = sb.Length == 0 ? string.Empty : "Relevant repository context:\n" + sb;
         return new RetrievalResult(context, order);
+    }
+
+    private static readonly string[] OverviewCues =
+    {
+        "explain", "describe", "overview", "summary", "summarize", "summarise", "purpose",
+        "what is this", "what does this", "what's this", "whats this", "what this",
+        "about this", "tell me about", "high level", "high-level", "how does this work",
+        "what does it do", "what do you do"
+    };
+
+    private static bool IsOverviewQuery(string prompt)
+    {
+        var p = prompt.ToLowerInvariant();
+        if (OverviewCues.Any(c => p.Contains(c))) return true;
+        var words = p.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return words.Length <= 4 &&
+               (p.Contains("project") || p.Contains("repo") || p.Contains("codebase") || p.Contains("app"));
+    }
+
+    /// <summary>README(s) first, then the most likely entry-point source file(s).</summary>
+    private IEnumerable<string> OverviewSeedFiles()
+    {
+        var files = _repo.EnumerateFiles().ToList();
+        var seeds = new List<string>();
+
+        seeds.AddRange(files
+            .Where(f => Path.GetFileNameWithoutExtension(f).Equals("readme", StringComparison.OrdinalIgnoreCase)
+                        || Path.GetFileName(f).StartsWith("readme", StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(SafeLength));
+
+        string[] entryNames = { "main", "program", "app", "index", "startup", "__main__" };
+        var repoName = Path.GetFileName(_repo.Current!.RootPath.TrimEnd(Path.DirectorySeparatorChar));
+        seeds.AddRange(files
+            .Where(IsSourceFile)
+            .Where(f =>
+            {
+                var stem = Path.GetFileNameWithoutExtension(f);
+                return entryNames.Contains(stem, StringComparer.OrdinalIgnoreCase)
+                       || stem.Equals(repoName, StringComparison.OrdinalIgnoreCase);
+            })
+            .OrderByDescending(SafeLength));
+
+        if (seeds.Count == 0)
+        {
+            var biggest = files.Where(IsSourceFile).OrderByDescending(SafeLength).FirstOrDefault();
+            if (biggest is not null) seeds.Add(biggest);
+        }
+
+        return seeds.Distinct(StringComparer.OrdinalIgnoreCase).Take(3);
+    }
+
+    private long SafeLength(string path)
+    {
+        try { return new FileInfo(path).Length; } catch { return 0; }
+    }
+
+    private static readonly HashSet<string> SourceExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".cs", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".ts", ".tsx", ".js", ".jsx",
+        ".py", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".swift", ".m", ".mm", ".vb"
+    };
+
+    private static bool IsSourceFile(string path) => SourceExtensions.Contains(Path.GetExtension(path));
+
+    /// <summary>Config/metadata files that are almost never the answer to a code question.</summary>
+    private static readonly HashSet<string> LowSignalNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig", ".gitkeep",
+        ".dockerignore", ".npmignore", ".prettierignore", "license", "license.txt",
+        "license.md", "copying", "notice", ".ds_store", "thumbs.db"
+    };
+
+    private static bool IsLowSignalFile(string path)
+    {
+        if (LowSignalNames.Contains(Path.GetFileName(path))) return true;
+        return Path.GetExtension(path).Equals(".lock", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -119,8 +208,11 @@ public class CodeRetrievalService : ICodeRetrievalService
     {
         var stop = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "the","and","for","with","this","that","from","have","what","how","where",
-            "please","code","file","function","method","class","add","fix","change","make"
+            "the","and","for","with","this","that","from","have","what","how","where","why","who",
+            "please","code","file","files","function","method","class","add","fix","change","make",
+            "explain","describe","summary","summarize","summarise","overview","about","project",
+            "repo","repository","codebase","app","application","does","doing","tell","give","detailed",
+            "detail","work","works","working","using","use","used","its","was","are","can","you"
         };
         return IdentifierRegex.Matches(prompt)
             .Select(m => m.Value)
