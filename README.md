@@ -54,12 +54,19 @@ device**:
   code viewer**; right ¼ switches between **Explorer** (repo tree) and **Chat** via bottom tabs.
 - **Open any local repo** — `File ▸ Open Repository`. Double-click a file in the tree to open it
   in a tab. The last repo is reloaded automatically on restart.
+- **Rendered README landing** — whenever a repo is loaded, its `README.md` opens by default and is
+  shown **rendered** (headings, lists, tables, **clickable links**, and **images** including SVG
+  badges — not raw Markdown). If there is no `.md` README the app falls back to a `README.txt`
+  (shown as plain text). Any `.md`/`.markdown` file opens rendered.
+- **Selectable, copyable text everywhere** — the code viewer, the rendered Markdown view, and the
+  chat (messages *and* workflow-step lines) all allow text selection and copy (Ctrl+C / right-click).
 - **Agentic chat over the repo** — ask questions, request refactors, re-implement methods, or add
   features. The agent can **search, read, and edit** files on disk.
 - **Live workflow trace** — every turn shows labeled steps (`PROMPT`, `RETRIEVE`, `MODEL`,
   `TOOL`, `RESULT`, `FINAL`) with the real data used, *before* the final answer. The `RETRIEVE`
-  step spells out the **exact query terms/expressions** fired at the code graph and trigram index,
-  and every step is also appended to a single combined **`logs/prompt-trace.log`**.
+  step spells out the **exact query terms/expressions** fired at the code graph and trigram index —
+  including **how the terms are combined** (OR/union across terms; each term an AND-of-trigrams
+  substring match) — and every step is also appended to a single combined **`logs/prompt-trace.log`**.
 - **Edits are applied to disk** — when the agent changes a file, the write is atomic, the
   **trigram index updates**, and any open tab **auto-refreshes** (read-only viewer; the AI is the
   only writer).
@@ -89,6 +96,10 @@ device**:
 | status: repo / indexing / model                        NPU|CPU     model name      |  <- status bar
 +------------------------------------------------------------------------------------+
 ```
+
+On load the repo's **README is opened and rendered** in the left pane by default. Markdown files
+(`.md`/`.markdown`) are shown as a rendered document; all other files use the read-only,
+syntax-highlighted code viewer.
 
 ---
 
@@ -241,18 +252,24 @@ members + source excerpts** into the context up front, then adds the **active do
 
 ### Retrieval transparency & the combined prompt-trace log
 Every prompt streams its **execution steps** into the chat (PROMPT → RETRIEVE → MODEL → TOOL →
-RESULT → FINAL). The **RETRIEVE** step is fully explicit about *what was searched for*: alongside
-the excerpts it pulled, it lists the exact query expressions fired at each layer —
+RESULT → FINAL). The **RETRIEVE** step is fully explicit about *what was searched for* and *how the
+terms were combined* — alongside the excerpts it pulled, it lists the exact query expressions fired
+at each layer, annotated with their boolean semantics:
 
 ```
-RETRIEVE  Code graph + trigram -> pulled 18 relevant excerpt(s): SystemProcessClassifier.h:47, …
-            code-graph symbol tokens: which, decides, activity, user, initiated, system
-            code-graph matched symbols: SystemProcessClassifier, IsUserProcess, IsSystemExePath, …
-            trigram index terms: which, decides, activity, user, initiated, system
+RETRIEVE  Code graph + trigram -> pulled 12 relevant excerpt(s): README.md, SystemProcessClassifier.h:47, …
+            active document: README.md
+            code-graph symbol tokens [OR/union across tokens; each symbol ranked by how many tokens overlap its name]: user, initiated, activity, system
+            code-graph matched symbols: IsUserProcess, SystemProcessClassifier, IsSystemExePath, …
+            trigram index terms [OR/union across terms; each term = substring match (all of its trigrams ANDed)]: user, initiated, activity, system
 ```
 
-The `search_code` tool likewise echoes the `terms fired: [...]` it expanded a query into. Every one
-of these steps — for **every** prompt across all repos and sessions — is also appended verbatim to a
+The combination is a mix of AND and OR: **within** a single term the trigram index requires *all*
+of that term's 3-grams (an AND that yields a substring match), while **across** the extracted
+concept tokens the results are OR-ed (unioned) so every concept is represented. The `search_code`
+tool likewise echoes the `terms fired [OR/union across terms; each term = substring / trigram-AND;
+the full phrase is tried first as a single term]: [...]` it expanded a query into. Every one of
+these steps — for **every** prompt across all repos and sessions — is also appended verbatim to a
 single combined trace file, **`logs/prompt-trace.log`**, with a per-turn header (timestamp, repo,
 model, device), the prompt, each numbered step, and the final `OUTCOME` / `ANSWER`. It is written by
 `PromptTraceLogger` (thread-safe, append-only, local-only) and is the first place to look when a
@@ -305,6 +322,11 @@ locally.
 - **Code graph:** `TreeSitter.DotNet` (native tree-sitter + bundled grammars for C/C++/C# and more)
   for symbol-aware, fully-local parsing.
 - **Code viewer:** `AvalonEdit` (read-only, syntax highlighting, line numbers).
+- **Markdown viewer:** `MdXaml` — renders Markdown to a read-only WPF FlowDocument, fully in-process
+  (no browser/WebView), used for README and `.md`/`.markdown` tabs. Links are clickable (open in the
+  default browser; in-page anchors jump within the document) and text is selectable. `MdXaml.Svg`
+  adds SVG image support (e.g. shields.io badges); remote/raster images load when a network is
+  available and degrade gracefully otherwise.
 - **DI / logging:** `Microsoft.Extensions.DependencyInjection`, `Microsoft.Extensions.Logging`
   (+ a private rolling file logger — no telemetry).
 - **Persistence:** `System.Text.Json` (settings, per-repo trigram index, code graph & chat).
@@ -406,5 +428,7 @@ Foundry Local caches downloaded models under your user profile
 
 - **No cloud inference.** All model execution is on-device via Foundry Local.
 - **No telemetry.** Logs are written locally only.
-- **Only egress:** Foundry Local's first-run download of the model and execution-provider
-  packages. After that, the app functions offline.
+- **Egress is limited to:** Foundry Local's first-run download of the model and execution-provider
+  packages, and — only when a rendered Markdown document references remote images (e.g. README
+  badges) — fetching those image URLs for display. Everything else (indexing, retrieval, chat,
+  code) runs offline; if the network is unavailable, remote images simply don't render.

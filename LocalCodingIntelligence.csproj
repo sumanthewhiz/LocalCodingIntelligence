@@ -13,6 +13,9 @@
     <AssemblyName>LocalCodingIntelligence</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\app-icon.ico</ApplicationIcon>
+    <!-- Fizzler (a CSS-selector transitive dep of MdXaml.Svg used for SVG rendering) only ships a
+         .NET Framework TFM but works fine at runtime; silence the cosmetic restore warning. -->
+    <NoWarn>$(NoWarn);NU1701</NoWarn>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(RuntimeIdentifier)'==''">
@@ -24,6 +27,8 @@
     <PackageReference Include="OpenAI" Version="2.1.0" />
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageReference Include="AvalonEdit" Version="6.3.0.90" />
+    <PackageReference Include="MdXaml" Version="1.27.0" />
+    <PackageReference Include="MdXaml.Svg" Version="1.27.0" />
     <PackageReference Include="TreeSitter.DotNet" Version="1.3.0" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="9.0.15" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="9.0.15" />

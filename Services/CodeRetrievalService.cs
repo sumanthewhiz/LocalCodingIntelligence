@@ -78,7 +78,8 @@ public class CodeRetrievalService : ICodeRetrievalService
         //     bridge from natural language to code vocabulary.
         if (_graph.HasGraph && budget > 0 && termList.Count > 0)
         {
-            queries.Add("code-graph symbol tokens: " + string.Join(", ", termList));
+            queries.Add("code-graph symbol tokens [OR/union across tokens; each symbol ranked by "
+                + "how many tokens overlap its name]: " + string.Join(", ", termList));
             // Search per concept-token and round-robin merge, so EVERY concept in the prompt is
             // represented (e.g. "user" -> IsUserProcess, "system" -> SystemProcessClassifier) instead
             // of one common token like "activity" flooding the results.
@@ -128,7 +129,9 @@ public class CodeRetrievalService : ICodeRetrievalService
         }
 
         // 4. Trigram search on candidate identifiers / phrases (skip low-signal config/dotfiles).
-        if (termList.Count > 0) queries.Add("trigram index terms: " + string.Join(", ", termList));
+        if (termList.Count > 0)
+            queries.Add("trigram index terms [OR/union across terms; each term = substring match "
+                + "(all of its trigrams ANDed)]: " + string.Join(", ", termList));
         foreach (var term in termList)
         {
             if (budget <= 0) break;

@@ -532,7 +532,9 @@ CRITICAL rules:
     {
         var sb = new StringBuilder();
         var terms = QueryTerms(query);
-        sb.AppendLine($"query: \"{query}\"  ->  terms fired: [{string.Join(", ", terms)}]");
+        sb.AppendLine($"query: \"{query}\"");
+        sb.AppendLine($"terms fired [OR/union across terms; each term = substring match, i.e. all of "
+            + $"its trigrams ANDed; the full phrase is tried first as a single term]: [{string.Join(", ", terms)}]");
 
         // 1. Symbol graph: definitions whose name matches the query concept.
         int symCount = 0;

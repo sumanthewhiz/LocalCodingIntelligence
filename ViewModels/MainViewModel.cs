@@ -217,6 +217,9 @@ public partial class MainViewModel : ObservableObject
                         string.Equals(d.FilePath, active, StringComparison.OrdinalIgnoreCase));
             }
 
+            // Land on the repo's README by default (rendered for .md, plain text for .txt).
+            OpenDefaultReadme();
+
             StatusText = "Ready.";
         }
         catch (Exception ex)
@@ -339,6 +342,41 @@ public partial class MainViewModel : ObservableObject
         OpenDocuments.Remove(doc);
         if (ActiveDocument == doc)
             ActiveDocument = OpenDocuments.LastOrDefault();
+    }
+
+    private static readonly string[] MarkdownReadmeExtensions = { ".md", ".markdown", ".mdown", ".mkd" };
+
+    /// <summary>Open the repo's README by default: README.md (rendered) &gt; README.txt (plain) &gt; nothing.</summary>
+    private void OpenDefaultReadme()
+    {
+        try
+        {
+            var readme = FindReadme();
+            if (readme is not null) OpenFile(readme);
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Opening default README failed."); }
+    }
+
+    /// <summary>Locate a README, preferring Markdown over .txt and the repo root over nested folders.</summary>
+    private string? FindReadme()
+    {
+        var root = _repo.Current?.RootPath;
+        if (string.IsNullOrEmpty(root)) return null;
+
+        static bool IsReadmeStem(string p) =>
+            Path.GetFileNameWithoutExtension(p).Equals("readme", StringComparison.OrdinalIgnoreCase);
+
+        var candidates = _repo.EnumerateFiles()
+            .Where(IsReadmeStem)
+            .OrderByDescending(f => string.Equals(Path.GetDirectoryName(f), root,
+                StringComparison.OrdinalIgnoreCase))   // repo root first
+            .ToList();
+
+        // Markdown README (if any) wins; only if none exists do we fall back to a .txt README.
+        return candidates.FirstOrDefault(f =>
+                   MarkdownReadmeExtensions.Contains(Path.GetExtension(f), StringComparer.OrdinalIgnoreCase))
+               ?? candidates.FirstOrDefault(f =>
+                   Path.GetExtension(f).Equals(".txt", StringComparison.OrdinalIgnoreCase));
     }
 
     private void OnAppEdit(string fullPath) => Dispatch(() =>
