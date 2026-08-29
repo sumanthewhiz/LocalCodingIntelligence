@@ -55,6 +55,7 @@ public partial class ChatViewModel : ObservableObject
     private readonly IFoundryLocalService _foundry;
     private readonly IRepositoryService _repo;
     private readonly ISettingsService _settings;
+    private readonly IPromptTraceLogger _trace;
     private readonly ILogger<ChatViewModel> _logger;
 
     private CancellationTokenSource? _cts;
@@ -81,6 +82,7 @@ public partial class ChatViewModel : ObservableObject
         IFoundryLocalService foundry,
         IRepositoryService repo,
         ISettingsService settings,
+        IPromptTraceLogger trace,
         ILogger<ChatViewModel> logger)
     {
         _orchestrator = orchestrator;
@@ -88,6 +90,7 @@ public partial class ChatViewModel : ObservableObject
         _foundry = foundry;
         _repo = repo;
         _settings = settings;
+        _trace = trace;
         _logger = logger;
     }
 
@@ -101,6 +104,14 @@ public partial class ChatViewModel : ObservableObject
     }
 
     private bool CanSend() => !IsBusy && !string.IsNullOrWhiteSpace(Input) && _repo.Current is not null;
+
+    private string? RepoDisplayName()
+    {
+        var root = _repo.Current?.RootPath;
+        return string.IsNullOrEmpty(root)
+            ? null
+            : Path.GetFileName(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+    }
 
     [RelayCommand(CanExecute = nameof(CanSend))]
     private async Task SendAsync()
@@ -121,6 +132,7 @@ public partial class ChatViewModel : ObservableObject
 
         _cts = new CancellationTokenSource();
         int genChars = 0;
+        _trace.BeginTurn(RepoDisplayName(), _foundry.ActiveModel?.Alias, _foundry.DeviceLabel, userText);
         try
         {
             // Workflow steps stream in as their own lines; the final answer is added last.
@@ -132,17 +144,22 @@ public partial class ChatViewModel : ObservableObject
                     genChars += token.Length;
                     Status = $"Model generating... ({genChars} chars)";
                 }),
-                step => Dispatch(() =>
+                step =>
                 {
-                    if (step.Kind == "model-call") genChars = 0;
-                    Status = step.Text;
-                    Messages.Add(new ChatMessageViewModel(
-                        ChatRole.Assistant, step.Text, isStatus: true, stepKind: step.Kind));
-                }),
+                    _trace.Step(step.Kind, step.Text);
+                    Dispatch(() =>
+                    {
+                        if (step.Kind == "model-call") genChars = 0;
+                        Status = step.Text;
+                        Messages.Add(new ChatMessageViewModel(
+                            ChatRole.Assistant, step.Text, isStatus: true, stepKind: step.Kind));
+                    });
+                },
                 _cts.Token);
 
             Status = string.Empty;
             Messages.Add(new ChatMessageViewModel(ChatRole.Assistant, answer));
+            _trace.EndTurn("answered", answer);
 
             _chatStore.Session.Messages.Add(new ChatMessage
             {
@@ -157,11 +174,13 @@ public partial class ChatViewModel : ObservableObject
         catch (OperationCanceledException)
         {
             Messages.Add(new ChatMessageViewModel(ChatRole.Assistant, "_(stopped)_"));
+            _trace.EndTurn("stopped", string.Empty);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Chat turn failed.");
             Messages.Add(new ChatMessageViewModel(ChatRole.Assistant, $"Error: {ex.Message}"));
+            _trace.EndTurn("error", ex.Message);
         }
         finally
         {

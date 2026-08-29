@@ -27,6 +27,7 @@ public partial class MainViewModel : ObservableObject
     private readonly ITrigramIndexService _index;
     private readonly ISemanticIndexService _semantic;
     private readonly IProjectRegistryService _registry;
+    private readonly ICodeGraphService _graph;
     private readonly IChatStore _chatStore;
     private readonly ISettingsService _settings;
     private readonly IFileWatcherService _watcher;
@@ -58,6 +59,7 @@ public partial class MainViewModel : ObservableObject
         ITrigramIndexService index,
         ISemanticIndexService semantic,
         IProjectRegistryService registry,
+        ICodeGraphService graph,
         IChatStore chatStore,
         ISettingsService settings,
         IFileWatcherService watcher,
@@ -71,6 +73,7 @@ public partial class MainViewModel : ObservableObject
         _index = index;
         _semantic = semantic;
         _registry = registry;
+        _graph = graph;
         _chatStore = chatStore;
         _settings = settings;
         _watcher = watcher;
@@ -218,6 +221,7 @@ public partial class MainViewModel : ObservableObject
             // unless this is the first time the project is indexed).
             await _index.LoadAsync(repoId);
             await _semantic.LoadAsync(repoId);
+            await _graph.LoadAsync(_settings.RepoDataDir(repoId));
             _ = Task.Run(() => BuildIndexAsync(repoId));
             _ = Task.Run(() => BuildSemanticAsync(repoId));
 
@@ -238,6 +242,9 @@ public partial class MainViewModel : ObservableObject
                         string.Equals(d.FilePath, active, StringComparison.OrdinalIgnoreCase));
             }
 
+            // Land on the repo's README by default (rendered for .md, plain text for .txt).
+            OpenDefaultReadme();
+
             StatusText = "Ready.";
         }
         catch (Exception ex)
@@ -257,7 +264,14 @@ public partial class MainViewModel : ObservableObject
             var progress = new Progress<double>(p => Dispatch(() => ProgressValue = p));
             await _index.BuildAsync(_repo.Current!.RootPath, progress, CancellationToken.None);
             await _index.SaveAsync(repoId);
-            Dispatch(() => StatusText = $"Indexed {_index.FileCount} files.");
+
+            // Tree-sitter code graph: parse supported sources into a navigable symbol graph.
+            Dispatch(() => StatusText = "Building code graph (tree-sitter)...");
+            await Task.Run(BuildCodeGraph);
+            await _graph.SaveAsync(_settings.RepoDataDir(repoId));
+
+            Dispatch(() => StatusText =
+                $"Indexed {_index.FileCount} files. Code graph: {_graph.SymbolCount} symbols, {_graph.ReferenceCount} refs.");
         }
         catch (Exception ex)
         {
@@ -320,6 +334,35 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    private void BuildCodeGraph()
+    {
+        _graph.Clear();
+        long maxBytes = _settings.Defaults.MaxFileBytes;
+        foreach (var file in _repo.EnumerateFiles())
+        {
+            if (!_graph.IsSupportedFile(file)) continue;
+            try
+            {
+                var fi = new FileInfo(file);
+                if (!fi.Exists || fi.Length == 0 || fi.Length > maxBytes) continue; // skip huge/vendored files
+                _graph.IndexFile(file, File.ReadAllText(file));
+            }
+            catch (Exception ex) { _logger.LogWarning(ex, "Code graph parse failed for {File}", file); }
+        }
+    }
+
+    private void GraphUpdateFile(string path)
+    {
+        if (!_graph.IsSupportedFile(path)) return;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length == 0 || fi.Length > _settings.Defaults.MaxFileBytes) { _graph.RemoveFile(path); return; }
+            _graph.IndexFile(path, File.ReadAllText(path));
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Code graph update failed for {Path}", path); }
+    }
+
     [RelayCommand]
     private void CloseRepository()
     {
@@ -336,6 +379,7 @@ public partial class MainViewModel : ObservableObject
         _repo.Close();
         _index.Clear();
         _semantic.Clear();
+        _graph.Clear();
         _chatStore.Clear();
         OpenDocuments.Clear();
         ActiveDocument = null;
@@ -384,10 +428,46 @@ public partial class MainViewModel : ObservableObject
             ActiveDocument = OpenDocuments.LastOrDefault();
     }
 
+    private static readonly string[] MarkdownReadmeExtensions = { ".md", ".markdown", ".mdown", ".mkd" };
+
+    /// <summary>Open the repo's README by default: README.md (rendered) &gt; README.txt (plain) &gt; nothing.</summary>
+    private void OpenDefaultReadme()
+    {
+        try
+        {
+            var readme = FindReadme();
+            if (readme is not null) OpenFile(readme);
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Opening default README failed."); }
+    }
+
+    /// <summary>Locate a README, preferring Markdown over .txt and the repo root over nested folders.</summary>
+    private string? FindReadme()
+    {
+        var root = _repo.Current?.RootPath;
+        if (string.IsNullOrEmpty(root)) return null;
+
+        static bool IsReadmeStem(string p) =>
+            Path.GetFileNameWithoutExtension(p).Equals("readme", StringComparison.OrdinalIgnoreCase);
+
+        var candidates = _repo.EnumerateFiles()
+            .Where(IsReadmeStem)
+            .OrderByDescending(f => string.Equals(Path.GetDirectoryName(f), root,
+                StringComparison.OrdinalIgnoreCase))   // repo root first
+            .ToList();
+
+        // Markdown README (if any) wins; only if none exists do we fall back to a .txt README.
+        return candidates.FirstOrDefault(f =>
+                   MarkdownReadmeExtensions.Contains(Path.GetExtension(f), StringComparer.OrdinalIgnoreCase))
+               ?? candidates.FirstOrDefault(f =>
+                   Path.GetExtension(f).Equals(".txt", StringComparison.OrdinalIgnoreCase));
+    }
+
     private void OnAppEdit(string fullPath) => Dispatch(() =>
     {
         ReloadIfOpen(fullPath);
         _ = _semantic.UpdateFileAsync(fullPath);
+        GraphUpdateFile(fullPath);
     });
 
     private void OnFileChanged(FileChangeEvent e)
@@ -400,15 +480,18 @@ public partial class MainViewModel : ObservableObject
                     ReloadIfOpen(e.FullPath);
                     _ = _index.UpdateFileAsync(e.FullPath);
                     _ = _semantic.UpdateFileAsync(e.FullPath);
+                    GraphUpdateFile(e.FullPath);
                     break;
                 case FileChangeKind.Created:
                     _ = _index.UpdateFileAsync(e.FullPath);
                     _ = _semantic.UpdateFileAsync(e.FullPath);
+                    GraphUpdateFile(e.FullPath);
                     Explorer.Refresh();
                     break;
                 case FileChangeKind.Deleted:
                     _ = _index.RemoveFileAsync(e.FullPath);
                     _ = _semantic.RemoveFileAsync(e.FullPath);
+                    _graph.RemoveFile(e.FullPath);
                     Explorer.Refresh();
                     break;
                 case FileChangeKind.Renamed:
@@ -416,9 +499,11 @@ public partial class MainViewModel : ObservableObject
                     {
                         _ = _index.RemoveFileAsync(e.OldFullPath);
                         _ = _semantic.RemoveFileAsync(e.OldFullPath);
+                        _graph.RemoveFile(e.OldFullPath);
                     }
                     _ = _index.UpdateFileAsync(e.FullPath);
                     _ = _semantic.UpdateFileAsync(e.FullPath);
+                    GraphUpdateFile(e.FullPath);
                     Explorer.Refresh();
                     break;
             }
@@ -459,6 +544,7 @@ public partial class MainViewModel : ObservableObject
             {
                 await _index.SaveAsync(_repo.Current.RepoId);
                 await _semantic.SaveAsync(_repo.Current.RepoId);
+                await _graph.SaveAsync(_settings.RepoDataDir(_repo.Current.RepoId));
                 await _chatStore.SaveAsync(_repo.Current.RepoId);
                 _registry.CloseProject(_repo.Current.RepoId);
             }

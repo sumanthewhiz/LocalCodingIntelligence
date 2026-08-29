@@ -9,6 +9,7 @@ public class CodeRetrievalService : ICodeRetrievalService
 {
     private readonly ITrigramIndexService _index;
     private readonly ISemanticIndexService _semantic;
+    private readonly ICodeGraphService _graph;
     private readonly IRepositoryService _repo;
     private readonly ISettingsService _settings;
     private readonly ILogger<CodeRetrievalService> _logger;
@@ -17,10 +18,12 @@ public class CodeRetrievalService : ICodeRetrievalService
         new(@"[A-Za-z_][A-Za-z0-9_]{2,}", RegexOptions.Compiled);
 
     public CodeRetrievalService(ITrigramIndexService index, ISemanticIndexService semantic,
-        IRepositoryService repo, ISettingsService settings, ILogger<CodeRetrievalService> logger)
+        ICodeGraphService graph, IRepositoryService repo, ISettingsService settings,
+        ILogger<CodeRetrievalService> logger)
     {
         _index = index;
         _semantic = semantic;
+        _graph = graph;
         _repo = repo;
         _settings = settings;
         _logger = logger;
@@ -29,7 +32,9 @@ public class CodeRetrievalService : ICodeRetrievalService
     public async Task<RetrievalResult> BuildContextAsync(string userPrompt, string? activeDocumentPath,
         CancellationToken ct)
     {
-        if (_repo.Current is null) return new RetrievalResult(string.Empty, Array.Empty<string>());
+        var queries = new List<string>();
+        if (_repo.Current is null)
+            return new RetrievalResult(string.Empty, Array.Empty<string>(), queries);
 
         int budget = _settings.Defaults.RagBudgetBytes;
         var sb = new StringBuilder();
@@ -38,29 +43,100 @@ public class CodeRetrievalService : ICodeRetrievalService
 
         // 1. Active document first (highest priority).
         if (!string.IsNullOrEmpty(activeDocumentPath) && File.Exists(activeDocumentPath))
+        {
             AppendFileExcerpt(sb, activeDocumentPath, included, order, ref budget, maxBytes: budget / 2);
+            queries.Add($"active document: {_repo.ToRepoRelative(activeDocumentPath)}");
+        }
 
         // 2. Explicit @-mentions.
-        foreach (Match m in Regex.Matches(userPrompt, @"@([^\s]+)"))
+        var mentions = Regex.Matches(userPrompt, @"@([^\s]+)").Select(m => m.Groups[1].Value).ToList();
+        foreach (var mtext in mentions)
         {
-            var mentioned = _repo.ToAbsolute(m.Groups[1].Value);
+            var mentioned = _repo.ToAbsolute(mtext);
             if (File.Exists(mentioned))
                 AppendFileExcerpt(sb, mentioned, included, order, ref budget, maxBytes: 4096);
         }
+        if (mentions.Count > 0) queries.Add("@-mentions: " + string.Join(", ", mentions));
 
-        // 3. Overview/"what is this project" queries: keyword/semantic search can still miss the
-        //    high-level intent, so seed the README and the main entry-point source directly.
+        // 3. Overview/"what is this project" queries: keyword/semantic search alone matches junk (a stray
+        //    word in .gitignore), so seed the README and the main entry-point source directly.
         if (IsOverviewQuery(userPrompt))
         {
-            foreach (var path in OverviewSeedFiles())
+            var seeds = OverviewSeedFiles().ToList();
+            foreach (var path in seeds)
             {
                 if (budget <= 0) break;
                 AppendFileExcerpt(sb, path, included, order, ref budget, maxBytes: Math.Min(budget, 6000));
+            }
+            if (seeds.Count > 0)
+                queries.Add("overview seed (README + entry-point): " +
+                    string.Join(", ", seeds.Select(p => _repo.ToRepoRelative(p))));
+        }
+
+        // Concept terms extracted from the prompt - fired at BOTH the code graph and the trigram index.
+        var termList = ExtractTerms(userPrompt).ToList();
+
+        // 3.5 Code graph: seed the DEFINITIONS whose names match the prompt's concept tokens, so
+        //     the model sees the actual methods/classes (e.g. SystemProcessClassifier + Classify)
+        //     up front - even if it later issues a poor search query. This is the symbol-aware
+        //     bridge from natural language to code vocabulary.
+        if (_graph.HasGraph && budget > 0 && termList.Count > 0)
+        {
+            queries.Add("code-graph symbol tokens [OR/union across tokens; each symbol ranked by "
+                + "how many tokens overlap its name]: " + string.Join(", ", termList));
+            // Search per concept-token and round-robin merge, so EVERY concept in the prompt is
+            // represented (e.g. "user" -> IsUserProcess, "system" -> SystemProcessClassifier) instead
+            // of one common token like "activity" flooding the results.
+            var perTerm = termList.Select(t => _graph.SearchSymbols(t,
+                SymbolKindGroup.Callables | SymbolKindGroup.Types, 4)).ToList();
+            var symHits = new List<SymbolHit>();
+            var seenSym = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int rank = 0; rank < 4 && symHits.Count < 8; rank++)
+                foreach (var list in perTerm)
+                {
+                    if (rank >= list.Count) continue;
+                    var s = list[rank].Symbol;
+                    if (seenSym.Add($"{s.Qualified}@{s.FilePath}:{s.StartLine}")) symHits.Add(list[rank]);
+                    if (symHits.Count >= 8) break;
+                }
+
+            if (symHits.Count > 0)
+            {
+                var head = new StringBuilder("\n=== Relevant symbols (tree-sitter code graph) ===\n");
+                var seededContainers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var h in symHits)
+                {
+                    var s = h.Symbol;
+                    int callers = _graph.ReferencingFiles(s.Name).Count;
+                    head.AppendLine($"- [{s.Kind}] {s.Qualified}  {_repo.ToRepoRelative(s.FilePath)}:{s.StartLine}"
+                        + (callers > 0 ? $"  (called from {callers} file(s))" : ""));
+                    // For a matched type, also list its member methods so their names surface.
+                    if (CodeSymbol.GroupOf(s.Kind) == SymbolKindGroup.Types && seededContainers.Add(s.Name))
+                        foreach (var m in _graph.MembersOf(s.Name).Where(m =>
+                                     CodeSymbol.GroupOf(m.Kind) == SymbolKindGroup.Callables).Take(12))
+                            head.AppendLine($"    . {m.Kind} {m.Name}  {_repo.ToRepoRelative(m.FilePath)}:{m.StartLine}");
+                }
+                var block = head.ToString();
+                sb.Append(block);
+                budget -= block.Length;
+                foreach (var h in symHits) order.Add($"{_repo.ToRepoRelative(h.Symbol.FilePath)}:{h.Symbol.StartLine}");
+                queries.Add("code-graph matched symbols: " +
+                    string.Join(", ", symHits.Take(8).Select(h => h.Symbol.Qualified)));
+
+                // Seed the source of the top few matched definitions (bodies / class headers).
+                foreach (var h in symHits.Take(4))
+                {
+                    if (budget <= 0) break;
+                    AppendSymbolExcerpt(sb, h.Symbol, included, order, ref budget);
+                }
             }
         }
 
         // 4. Hybrid retrieval: fuse lexical (trigram) + semantic (embeddings) via RRF.
         //    Skip low-signal config/dotfiles (e.g. .gitignore) that pollute overview answers.
+        if (termList.Count > 0)
+            queries.Add("hybrid index terms [trigram substring (AND of trigrams) + semantic embeddings, "
+                + "fused via Reciprocal Rank Fusion]: " + string.Join(", ", termList));
         var fused = await FusedHitsAsync(userPrompt, ct);
         foreach (var hit in fused)
         {
@@ -71,7 +147,32 @@ public class CodeRetrievalService : ICodeRetrievalService
         }
 
         var context = sb.Length == 0 ? string.Empty : "Relevant repository context:\n" + sb;
-        return new RetrievalResult(context, order);
+        return new RetrievalResult(context, order, queries);
+    }
+
+    /// <summary>Seed the source of a symbol definition (method body / class header) into the context.</summary>
+    private void AppendSymbolExcerpt(StringBuilder sb, CodeSymbol s, HashSet<string> included,
+        List<string> order, ref int budget)
+    {
+        var key = $"{s.FilePath}#{s.StartLine}";
+        if (!included.Add(key)) return;
+        try
+        {
+            if (!File.Exists(s.FilePath)) return;
+            var lines = File.ReadAllLines(s.FilePath);
+            int start = Math.Max(1, s.StartLine);
+            int end = Math.Min(lines.Length, Math.Min(s.EndLine, start + 40)); // cap long bodies
+            var rel = _repo.ToRepoRelative(s.FilePath);
+            var excerpt = new StringBuilder();
+            excerpt.Append($"\n=== {s.Qualified} [{s.Kind}] {rel}:{start}-{end} ===\n");
+            for (int i = start; i <= end; i++)
+                excerpt.Append($"{i}: {lines[i - 1]}\n");
+            var block = excerpt.ToString();
+            sb.Append(block);
+            budget -= block.Length;
+            order.Add($"{rel}:{start}");
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Symbol excerpt failed for {Sym}", s.Qualified); }
     }
 
     private static readonly string[] OverviewCues =
@@ -86,6 +187,7 @@ public class CodeRetrievalService : ICodeRetrievalService
     {
         var p = prompt.ToLowerInvariant();
         if (OverviewCues.Any(c => p.Contains(c))) return true;
+        // Very short, non-specific prompts like "explain this project" / "what is this".
         var words = p.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         return words.Length <= 4 &&
                (p.Contains("project") || p.Contains("repo") || p.Contains("codebase") || p.Contains("app"));
@@ -97,11 +199,13 @@ public class CodeRetrievalService : ICodeRetrievalService
         var files = _repo.EnumerateFiles().ToList();
         var seeds = new List<string>();
 
+        // READMEs (any casing/extension), largest first (usually the most complete).
         seeds.AddRange(files
             .Where(f => Path.GetFileNameWithoutExtension(f).Equals("readme", StringComparison.OrdinalIgnoreCase)
                         || Path.GetFileName(f).StartsWith("readme", StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(SafeLength));
 
+        // Entry-point / main source files by conventional name.
         string[] entryNames = { "main", "program", "app", "index", "startup", "__main__" };
         var repoName = Path.GetFileName(_repo.Current!.RootPath.TrimEnd(Path.DirectorySeparatorChar));
         seeds.AddRange(files
@@ -114,6 +218,7 @@ public class CodeRetrievalService : ICodeRetrievalService
             })
             .OrderByDescending(SafeLength));
 
+        // Fallback: the largest single source file (often the core of a small project).
         if (seeds.Count == 0)
         {
             var biggest = files.Where(IsSourceFile).OrderByDescending(SafeLength).FirstOrDefault();
@@ -146,8 +251,10 @@ public class CodeRetrievalService : ICodeRetrievalService
 
     private static bool IsLowSignalFile(string path)
     {
-        if (LowSignalNames.Contains(Path.GetFileName(path))) return true;
-        return Path.GetExtension(path).Equals(".lock", StringComparison.OrdinalIgnoreCase);
+        var name = Path.GetFileName(path);
+        if (LowSignalNames.Contains(name)) return true;
+        var ext = Path.GetExtension(path);
+        return ext.Equals(".lock", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

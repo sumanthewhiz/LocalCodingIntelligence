@@ -50,11 +50,13 @@ public partial class App : Application
         sc.AddSingleton<IRepositoryService, RepositoryService>();
         sc.AddSingleton<ITrigramIndexService, TrigramIndexService>();
         sc.AddSingleton<ISemanticIndexService, SemanticIndexService>();
+        sc.AddSingleton<ICodeGraphService, CodeGraphService>();
         sc.AddSingleton<ICodeRetrievalService, CodeRetrievalService>();
         sc.AddSingleton<IWorkspaceEditService, WorkspaceEditService>();
         sc.AddSingleton<IBuildService, BuildService>();
         sc.AddSingleton<IFileWatcherService, FileWatcherService>();
         sc.AddSingleton<IChatStore, ChatStore>();
+        sc.AddSingleton<IPromptTraceLogger, PromptTraceLogger>();
         sc.AddSingleton<IFoundryLocalService, FoundryLocalService>();
         sc.AddSingleton<IChatOrchestrator, ChatOrchestrator>();
 

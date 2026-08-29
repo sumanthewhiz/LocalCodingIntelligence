@@ -40,7 +40,7 @@
                                 <StackPanel>
                                     <TextBlock Text="{Binding RoleLabel}" FontWeight="Bold" Opacity="0.6"
                                                FontSize="11" Margin="0,0,0,3"/>
-                                    <TextBlock Text="{Binding Content}" TextWrapping="Wrap"/>
+                                    <TextBox Style="{StaticResource SelectableText}" Text="{Binding Content}"/>
                                 </StackPanel>
                             </Border>
 
@@ -59,9 +59,10 @@
                                         <TextBlock Text="{Binding StepLabel}" Foreground="White"
                                                    FontSize="9.5" FontWeight="Bold"/>
                                     </Border>
-                                    <TextBlock Grid.Column="1" Text="{Binding Content}" TextWrapping="Wrap"
-                                               Foreground="{StaticResource MutedBrush}" FontSize="11.5"
-                                               VerticalAlignment="Center"/>
+                                    <TextBox Grid.Column="1" Style="{StaticResource SelectableText}"
+                                             Text="{Binding Content}"
+                                             Foreground="{StaticResource MutedBrush}" FontSize="11.5"
+                                             VerticalAlignment="Center"/>
                                 </Grid>
                             </Border>
                         </Grid>

@@ -18,7 +18,7 @@ your CPU or NPU via **Foundry Local**; no code and no prompts ever leave the dev
 4. [How it works (end-to-end workflow)](#how-it-works)
 5. [Architecture](#architecture)
 6. [The agentic tool loop](#the-agentic-tool-loop)
-7. [Trigram index & retrieval](#trigram-index--retrieval)
+7. [Code graph (tree-sitter) & trigram index](#code-graph-tree-sitter--trigram-index)
 8. [On-device models (Foundry Local)](#on-device-models-foundry-local)
 9. [Chat memory & compaction](#chat-memory--compaction)
 10. [Tech stack](#tech-stack)
@@ -41,10 +41,10 @@ device**:
   egress is Foundry Local's one-time model/execution-provider download.
 - **CPU/NPU only.** It deliberately targets execution providers that run on **NPU or CPU**
   (never a GPU-exclusive path), so it works on ordinary laptops and Copilot+ PCs.
-- **Repo-aware, hybrid retrieval** — a **trigram (lexical) index** and a **semantic (embedding)
-  index** are fused so the agent finds code both by exact identifiers and by concept/meaning. The
-  semantic index is built once per project and updated incrementally (never fully rebuilt on
-  startup).
+- **Repo-aware, hybrid retrieval** — a **tree-sitter code graph**, a **trigram (lexical) index**,
+  and a **semantic (embedding) index** are fused so the agent finds code by *symbol* (definitions,
+  references, members), by exact identifiers, and by concept/meaning. Indexes are built once per
+  project and updated incrementally (never fully rebuilt on startup).
 - **Transparent.** The chat shows the actual step-by-step workflow (prompt → retrieval →
   model → tools → answer) so you can see *how* an answer was produced.
 
@@ -56,10 +56,19 @@ device**:
   code viewer**; right ¼ switches between **Explorer** (repo tree) and **Chat** via bottom tabs.
 - **Open any local repo** — `File ▸ Open Repository`. Double-click a file in the tree to open it
   in a tab. The last repo is reloaded automatically on restart.
+- **Rendered README landing** — whenever a repo is loaded, its `README.md` opens by default and is
+  shown **rendered** (headings, lists, tables, **clickable links**, and **images** including SVG
+  badges — not raw Markdown). If there is no `.md` README the app falls back to a `README.txt`
+  (shown as plain text). Any `.md`/`.markdown` file opens rendered.
+- **Selectable, copyable text everywhere** — the code viewer, the rendered Markdown view, and the
+  chat (messages *and* workflow-step lines) all allow text selection and copy (Ctrl+C / right-click).
 - **Agentic chat over the repo** — ask questions, request refactors, re-implement methods, or add
   features. The agent can **search, read, and edit** files on disk.
 - **Live workflow trace** — every turn shows labeled steps (`PROMPT`, `RETRIEVE`, `MODEL`,
-  `TOOL`, `RESULT`, `FINAL`) with the real data used, *before* the final answer.
+  `TOOL`, `RESULT`, `FINAL`) with the real data used, *before* the final answer. The `RETRIEVE`
+  step spells out the **exact query terms/expressions** fired at the code graph and trigram index —
+  including **how the terms are combined** (OR/union across terms; each term an AND-of-trigrams
+  substring match) — and every step is also appended to a single combined **`logs/prompt-trace.log`**.
 - **Edits are applied to disk** — when the agent changes a file, the write is atomic, the
   **trigram index updates**, and any open tab **auto-refreshes** (read-only viewer; the AI is the
   only writer).
@@ -90,6 +99,10 @@ device**:
 +------------------------------------------------------------------------------------+
 ```
 
+On load the repo's **README is opened and rendered** in the left pane by default. Markdown files
+(`.md`/`.markdown`) are shown as a rendered document; all other files use the read-only,
+syntax-highlighted code viewer.
+
 ---
 
 ## How it works
@@ -113,10 +126,11 @@ Assistant  ->  "The ChatOrchestrator class coordinates ..."   (the answer)
 Step by step:
 
 1. **Prompt.** Your message is received; a workflow step is emitted.
-2. **Retrieve.** `CodeRetrievalService` runs **hybrid retrieval** — the lexical **trigram index**
-   plus the **semantic embedding index** — fuses them with Reciprocal Rank Fusion (plus the active
-   document and any `@file` mentions), assembles a budgeted context block, and reports which
-   excerpts it pulled in.
+2. **Retrieve.** `CodeRetrievalService` grounds the model with the **tree-sitter code graph**
+   (symbol definitions/references), the lexical **trigram index**, and the **semantic embedding
+   index** — fusing trigram + semantic with Reciprocal Rank Fusion, plus the active document and
+   any `@file` mentions — assembles a budgeted context block, and reports which excerpts (and the
+   exact query terms) it pulled in.
 3. **Reason.** The prompt + retrieved context + compacted history are sent to the local model
    through `FoundryLocalService`.
 4. **Act (optional).** The model replies with a single JSON action. If it's a **tool** call
@@ -156,8 +170,9 @@ indexing, and file I/O run off the UI thread and marshal back through the dispat
 | `RepositoryService` | Opens a repo, computes a stable `RepoId`, enumerates files, applies ignore globs, path-safety checks. |
 | `TrigramIndexService` | Builds/persists/incrementally-updates the lexical trigram inverted index; answers substring searches. |
 | `SemanticIndexService` | Chunks + embeds files into vectors; persists/incrementally-updates them; answers cosine-similarity (concept) searches. |
-| `CodeRetrievalService` | Fuses trigram + semantic results (RRF) into a budgeted RAG context block and reports the excerpts pulled. |
-| `ChatOrchestrator` | The agentic ReAct loop: prompt → hybrid retrieval → model → tools (incl. `search_code`, `build`) → answer; emits workflow steps. |
+| `CodeGraphService` | Parses sources with **tree-sitter** into a navigable symbol graph (definitions + call edges); answers find-definition / find-references / list-symbols. |
+| `CodeRetrievalService` | Seeds code-graph symbols, then fuses trigram + semantic results (RRF) into a budgeted RAG context block and reports the excerpts (and query terms) pulled. |
+| `ChatOrchestrator` | The agentic ReAct loop: prompt → hybrid retrieval → model → tools (incl. `search_code`, `find_definition`, `build`) → answer; emits workflow steps. |
 | `WorkspaceEditService` | Applies agent edits to disk atomically (write/create/apply-edit/delete) with repo path guards; raises change events. |
 | `BuildService` | Compiles the repo (`dotnet build` or a custom command) so edits are verified. |
 | `ChatStore` | Loads/saves per-repo chat sessions (history + rolling summary). |
@@ -177,7 +192,10 @@ system prompt instructs the model to reply with exactly one fenced ```json objec
 
 | Action | Purpose |
 |---|---|
-| `search_code` | Search the repo via the trigram index. |
+| `search_code` | Hybrid search: **tree-sitter symbol graph** (definitions, ranked, with kind + file:line) then trigram substring hits. |
+| `find_definition` | Jump to where a symbol (function/method/class/…) is **defined**. |
+| `find_references` | List where a symbol is **called/used** (callers), most cross-cutting first. |
+| `list_symbols` | Outline all symbols defined in a file. |
 | `list_dir` | List a directory. |
 | `read_file` | Read a file (optional line range). |
 | `write_file` | Overwrite/create a file with full content. |
@@ -200,13 +218,31 @@ so a single read is usually enough to answer.
 
 ---
 
-## Retrieval: hybrid trigram + semantic index
+## Retrieval architecture: code graph + trigram + semantic
 
-Retrieval combines two complementary local indexes and fuses them, giving higher-relevance
-results than either alone:
+Search is built from three complementary local layers, fused for higher relevance than any alone:
 
-### Lexical — trigram inverted index
-A persistent **trigram inverted index** (the classic Russ Cox / Google Code Search approach):
+### Symbol layer — the tree-sitter code graph (`CodeGraphService`)
+Every supported source file (C, C++, C#, and other tree-sitter grammars) is parsed into an AST and
+distilled into a **navigable code graph**:
+- **Definitions** — functions, methods, classes, structs, enums, unions, namespaces, fields,
+  properties — each with its *kind*, *qualified name*, *container*, *source span*, and *signature*.
+- **Call edges** — which function calls which (`call_expression` / `invocation_expression`),
+  enabling **find-references** and "who calls this" reasoning.
+- Persisted per repo (`codegraph.json`), built in the background on load and updated incrementally
+  as files change. Runs on the bundled native tree-sitter grammars (win-arm64 / win-x64) — no
+  network, no model.
+
+This makes the index **navigable and symbol-aware**: the agent can ask *find the definition of X*,
+*who calls X*, or *outline this file*, and "which method does X" is answered structurally
+(ranked definitions) rather than by substring luck. Example — for *"which method decides whether an
+activity is user- or system-initiated?"* the graph surfaces the `Classify` method and, via call
+edges, shows it is the one invoked across multiple monitors (the central decision) rather than the
+per-monitor helper functions.
+
+### Lexical layer — the trigram inverted index (`TrigramIndexService`)
+A persistent **trigram inverted index** (the classic Russ Cox / Google Code Search approach) for
+exact/substring matching, and for any file the code graph doesn't parse:
 - Each indexed file contributes the set of its 3-character substrings (case-folded); the index
   maps **trigram → file ids**.
 - A query is decomposed into trigrams; candidate files are the **intersection** of their posting
@@ -256,6 +292,30 @@ lexical and semantic retrievers and merge their rankings with **Reciprocal Rank 
 `[sem]`, or `[both]`. If no embedding model is available, retrieval **degrades gracefully to
 trigram-only** with no error. `CodeRetrievalService` still prioritizes the **active document** and
 explicit `@path` mentions first, within a configurable byte budget.
+### Retrieval transparency & the combined prompt-trace log
+Every prompt streams its **execution steps** into the chat (PROMPT → RETRIEVE → MODEL → TOOL →
+RESULT → FINAL). The **RETRIEVE** step is fully explicit about *what was searched for* and *how the
+terms were combined* — alongside the excerpts it pulled, it lists the exact query expressions fired
+at each layer, annotated with their boolean semantics:
+
+```
+RETRIEVE  Code graph + trigram -> pulled 12 relevant excerpt(s): README.md, SystemProcessClassifier.h:47, …
+            active document: README.md
+            code-graph symbol tokens [OR/union across tokens; each symbol ranked by how many tokens overlap its name]: user, initiated, activity, system
+            code-graph matched symbols: IsUserProcess, SystemProcessClassifier, IsSystemExePath, …
+            trigram index terms [OR/union across terms; each term = substring match (all of its trigrams ANDed)]: user, initiated, activity, system
+```
+
+The combination is a mix of AND and OR: **within** a single term the trigram index requires *all*
+of that term's 3-grams (an AND that yields a substring match), while **across** the extracted
+concept tokens the results are OR-ed (unioned) so every concept is represented. The `search_code`
+tool likewise echoes the `terms fired [OR/union across terms; each term = substring / trigram-AND;
+the full phrase is tried first as a single term]: [...]` it expanded a query into. Every one of
+these steps — for **every** prompt across all repos and sessions — is also appended verbatim to a
+single combined trace file, **`logs/prompt-trace.log`**, with a per-turn header (timestamp, repo,
+model, device), the prompt, each numbered step, and the final `OUTCOME` / `ANSWER`. It is written by
+`PromptTraceLogger` (thread-safe, append-only, local-only) and is the first place to look when a
+prompt behaves unexpectedly.
 
 ---
 
@@ -305,10 +365,17 @@ locally.
 - **AI:** `Microsoft.AI.Foundry.Local.WinML` (on-device chat **and embeddings**), `OpenAI` (client types).
 - **MVVM:** `CommunityToolkit.Mvvm` (`ObservableProperty`, `RelayCommand`,
   `NotifyCanExecuteChangedFor`).
+- **Code graph:** `TreeSitter.DotNet` (native tree-sitter + bundled grammars for C/C++/C# and more)
+  for symbol-aware, fully-local parsing.
 - **Code viewer:** `AvalonEdit` (read-only, syntax highlighting, line numbers).
+- **Markdown viewer:** `MdXaml` — renders Markdown to a read-only WPF FlowDocument, fully in-process
+  (no browser/WebView), used for README and `.md`/`.markdown` tabs. Links are clickable (open in the
+  default browser; in-page anchors jump within the document) and text is selectable. `MdXaml.Svg`
+  adds SVG image support (e.g. shields.io badges); remote/raster images load when a network is
+  available and degrade gracefully otherwise.
 - **DI / logging:** `Microsoft.Extensions.DependencyInjection`, `Microsoft.Extensions.Logging`
   (+ a private rolling file logger — no telemetry).
-- **Persistence:** `System.Text.Json` (settings, per-repo index & chat).
+- **Persistence:** `System.Text.Json` (settings, per-repo trigram index, code graph & chat).
 
 ---
 
@@ -400,9 +467,11 @@ All under `%LOCALAPPDATA%\LocalCodingIntelligence\`:
 settings.json                      global user settings
 projects.json                      per-project registry: semantic status, timestamps, counts
 logs/app-YYYYMMDD.log              local rolling log (no telemetry)
+logs/prompt-trace.log              single combined per-prompt execution trace (all repos/sessions)
 repos/<repoId>/
   ├─ index.json                    persisted trigram (lexical) index for that repo
   ├─ semantic.bin                  persisted embedding index + per-file fingerprints
+  ├─ codegraph.json                persisted tree-sitter symbol graph (definitions + call edges)
   └─ chat.json                     that repo's chat history + rolling summary
 ```
 
@@ -416,5 +485,7 @@ Foundry Local caches downloaded models under your user profile
 
 - **No cloud inference.** All model execution is on-device via Foundry Local.
 - **No telemetry.** Logs are written locally only.
-- **Only egress:** Foundry Local's first-run download of the model and execution-provider
-  packages. After that, the app functions offline.
+- **Egress is limited to:** Foundry Local's first-run download of the model and execution-provider
+  packages, and — only when a rendered Markdown document references remote images (e.g. README
+  badges) — fetching those image URLs for display. Everything else (indexing, retrieval, chat,
+  code) runs offline; if the network is unavailable, remote images simply don't render.

@@ -1,0 +1,17 @@
+<UserControl x:Class="LocalCodingIntelligence.Views.MarkdownDocumentView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mdxam="clr-namespace:MdXaml;assembly=MdXaml">
+    <!-- Renders the file's Markdown as a read-only FlowDocument. Bound to Text so it
+         auto-refreshes when the agent edits the file on disk. Text is selectable, links
+         are clickable (open in the default browser), and SVG/raster images are loaded. -->
+    <mdxam:MarkdownScrollViewer x:Name="Viewer"
+                                Markdown="{Binding Text}"
+                                MarkdownStyle="{x:Static mdxam:MarkdownStyle.Standard}"
+                                IsSelectionEnabled="True"
+                                ClickAction="SafetyOpenBrowser"
+                                Background="#FFFFFFFF"
+                                Padding="16,8,16,16"
+                                HorizontalScrollBarVisibility="Auto"
+                                VerticalScrollBarVisibility="Auto"/>
+</UserControl>

@@ -3,10 +3,22 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:views="clr-namespace:LocalCodingIntelligence.Views"
         xmlns:vm="clr-namespace:LocalCodingIntelligence.ViewModels"
+        xmlns:conv="clr-namespace:LocalCodingIntelligence.Converters"
         Title="Local Coding Intelligence"
         WindowState="Maximized" WindowStartupLocation="CenterScreen"
         MinWidth="900" MinHeight="600"
         Closing="OnClosing">
+    <Window.Resources>
+        <DataTemplate x:Key="CodeDocTemplate">
+            <views:CodeDocumentView/>
+        </DataTemplate>
+        <DataTemplate x:Key="MarkdownDocTemplate">
+            <views:MarkdownDocumentView/>
+        </DataTemplate>
+        <conv:DocumentTemplateSelector x:Key="DocTemplateSelector"
+                                       CodeTemplate="{StaticResource CodeDocTemplate}"
+                                       MarkdownTemplate="{StaticResource MarkdownDocTemplate}"/>
+    </Window.Resources>
     <DockPanel>
         <Menu DockPanel.Dock="Top">
             <MenuItem Header="_File">
@@ -63,6 +75,7 @@
                 <TabControl x:Name="DocTabs" TabStripPlacement="Top"
                             ItemsSource="{Binding OpenDocuments}"
                             SelectedItem="{Binding ActiveDocument}"
+                            ContentTemplateSelector="{StaticResource DocTemplateSelector}"
                             Visibility="{Binding HasRepository,
                                 Converter={StaticResource BoolToVisibility}}">
                     <TabControl.ItemTemplate>
@@ -77,11 +90,6 @@
                             </StackPanel>
                         </DataTemplate>
                     </TabControl.ItemTemplate>
-                    <TabControl.ContentTemplate>
-                        <DataTemplate>
-                            <views:CodeDocumentView/>
-                        </DataTemplate>
-                    </TabControl.ContentTemplate>
                 </TabControl>
 
                 <!-- Empty state -->
