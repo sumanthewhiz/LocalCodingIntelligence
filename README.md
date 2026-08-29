@@ -57,7 +57,9 @@ device**:
 - **Agentic chat over the repo** — ask questions, request refactors, re-implement methods, or add
   features. The agent can **search, read, and edit** files on disk.
 - **Live workflow trace** — every turn shows labeled steps (`PROMPT`, `RETRIEVE`, `MODEL`,
-  `TOOL`, `RESULT`, `FINAL`) with the real data used, *before* the final answer.
+  `TOOL`, `RESULT`, `FINAL`) with the real data used, *before* the final answer. The `RETRIEVE`
+  step spells out the **exact query terms/expressions** fired at the code graph and trigram index,
+  and every step is also appended to a single combined **`logs/prompt-trace.log`**.
 - **Edits are applied to disk** — when the agent changes a file, the write is atomic, the
   **trigram index updates**, and any open tab **auto-refreshes** (read-only viewer; the AI is the
   only writer).
@@ -237,6 +239,25 @@ token** (round-robin, so every concept is represented), seeds the matched **defi
 members + source excerpts** into the context up front, then adds the **active document**, explicit
 `@path` mentions, and trigram hits for salient identifiers — all within a configurable byte budget.
 
+### Retrieval transparency & the combined prompt-trace log
+Every prompt streams its **execution steps** into the chat (PROMPT → RETRIEVE → MODEL → TOOL →
+RESULT → FINAL). The **RETRIEVE** step is fully explicit about *what was searched for*: alongside
+the excerpts it pulled, it lists the exact query expressions fired at each layer —
+
+```
+RETRIEVE  Code graph + trigram -> pulled 18 relevant excerpt(s): SystemProcessClassifier.h:47, …
+            code-graph symbol tokens: which, decides, activity, user, initiated, system
+            code-graph matched symbols: SystemProcessClassifier, IsUserProcess, IsSystemExePath, …
+            trigram index terms: which, decides, activity, user, initiated, system
+```
+
+The `search_code` tool likewise echoes the `terms fired: [...]` it expanded a query into. Every one
+of these steps — for **every** prompt across all repos and sessions — is also appended verbatim to a
+single combined trace file, **`logs/prompt-trace.log`**, with a per-turn header (timestamp, repo,
+model, device), the prompt, each numbered step, and the final `OUTCOME` / `ANSWER`. It is written by
+`PromptTraceLogger` (thread-safe, append-only, local-only) and is the first place to look when a
+prompt behaves unexpectedly.
+
 ---
 
 ## On-device models (Foundry Local)
@@ -368,6 +389,7 @@ All under `%LOCALAPPDATA%\LocalCodingIntelligence\`:
 ```
 settings.json                      global user settings
 logs/app-YYYYMMDD.log              local rolling log (no telemetry)
+logs/prompt-trace.log              single combined per-prompt execution trace (all repos/sessions)
 repos/<repoId>/
   ├─ index.json                    persisted trigram (lexical) index for that repo
   ├─ codegraph.json                persisted tree-sitter symbol graph (definitions + call edges)

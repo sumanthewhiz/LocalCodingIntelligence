@@ -54,6 +54,7 @@ public partial class App : Application
         sc.AddSingleton<IBuildService, BuildService>();
         sc.AddSingleton<IFileWatcherService, FileWatcherService>();
         sc.AddSingleton<IChatStore, ChatStore>();
+        sc.AddSingleton<IPromptTraceLogger, PromptTraceLogger>();
         sc.AddSingleton<IFoundryLocalService, FoundryLocalService>();
         sc.AddSingleton<IChatOrchestrator, ChatOrchestrator>();
 

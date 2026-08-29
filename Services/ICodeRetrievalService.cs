@@ -4,7 +4,15 @@ namespace LocalCodingIntelligence.Services;
 /// Result of a retrieval pass: the assembled context block and the repo-relative
 /// paths of the excerpts that were included (used to visualize the workflow).
 /// </summary>
-public record RetrievalResult(string Context, IReadOnlyList<string> IncludedFiles);
+/// <summary>
+/// Result of a retrieval pass: the assembled context block, the repo-relative paths of the
+/// excerpts included, and the human-readable retrieval queries/terms that were fired (for the
+/// workflow trace and the prompt-trace log).
+/// </summary>
+public record RetrievalResult(
+    string Context,
+    IReadOnlyList<string> IncludedFiles,
+    IReadOnlyList<string> Queries);
 
 public interface ICodeRetrievalService
 {

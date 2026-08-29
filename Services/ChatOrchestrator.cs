@@ -109,11 +109,13 @@ CRITICAL rules:
         // Retrieve relevant code from the code graph (tree-sitter) + trigram index.
         var retrieval = _retrieval.BuildContext(userMessage, activeDocumentPath);
         string retrievalSrc = _graph.HasGraph ? "Code graph + trigram" : "Trigram index";
-        onStep(retrieval.IncludedFiles.Count > 0
-            ? new AgentStep("retrieval",
-                $"{retrievalSrc} -> pulled {retrieval.IncludedFiles.Count} relevant excerpt(s): {JoinFiles(retrieval.IncludedFiles)}")
-            : new AgentStep("retrieval",
-                $"{retrievalSrc} -> no direct matches; the agent will search on demand."));
+        var retrievalDetail = new StringBuilder();
+        retrievalDetail.Append(retrieval.IncludedFiles.Count > 0
+            ? $"{retrievalSrc} -> pulled {retrieval.IncludedFiles.Count} relevant excerpt(s): {JoinFiles(retrieval.IncludedFiles)}"
+            : $"{retrievalSrc} -> no direct matches; the agent will search on demand.");
+        foreach (var q in retrieval.Queries)
+            retrievalDetail.Append("\n    " + q);   // show the exact keywords/expressions fired
+        onStep(new AgentStep("retrieval", retrievalDetail.ToString()));
 
         int maxIter = _settings.Defaults.MaxAgentIterations;
         string finalAnswer = string.Empty;
@@ -529,11 +531,15 @@ CRITICAL rules:
     private string SearchCode(string query)
     {
         var sb = new StringBuilder();
+        var terms = QueryTerms(query);
+        sb.AppendLine($"query: \"{query}\"  ->  terms fired: [{string.Join(", ", terms)}]");
 
         // 1. Symbol graph: definitions whose name matches the query concept.
+        int symCount = 0;
         if (_graph.HasGraph)
         {
             var syms = _graph.SearchSymbols(query, SymbolKindGroup.All, 12);
+            symCount = syms.Count;
             if (syms.Count > 0)
             {
                 sb.AppendLine("Symbols (tree-sitter code graph):");
@@ -550,7 +556,6 @@ CRITICAL rules:
 
         // 2. Trigram substring hits (raw text), skipping low-signal files. For multiword / phrase /
         //    "A OR B" queries, search each token so we still surface text (comments, strings, etc.).
-        var terms = QueryTerms(query);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var lex = new StringBuilder();
         int shown = 0;
@@ -570,7 +575,8 @@ CRITICAL rules:
         }
         if (lex.Length > 0) { sb.AppendLine("Text matches (trigram):"); sb.Append(lex); }
 
-        return sb.Length == 0 ? "No matches found." : sb.ToString();
+        if (symCount == 0 && lex.Length == 0) sb.AppendLine("No matches found.");
+        return sb.ToString().TrimEnd();
     }
 
     private static readonly Regex TermSplit = new(@"[^A-Za-z0-9_\-]+", RegexOptions.Compiled);

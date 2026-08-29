@@ -28,7 +28,9 @@ public class CodeRetrievalService : ICodeRetrievalService
 
     public RetrievalResult BuildContext(string userPrompt, string? activeDocumentPath)
     {
-        if (_repo.Current is null) return new RetrievalResult(string.Empty, Array.Empty<string>());
+        var queries = new List<string>();
+        if (_repo.Current is null)
+            return new RetrievalResult(string.Empty, Array.Empty<string>(), queries);
 
         int budget = _settings.Defaults.RagBudgetBytes;
         var sb = new StringBuilder();
@@ -37,37 +39,49 @@ public class CodeRetrievalService : ICodeRetrievalService
 
         // 1. Active document first (highest priority).
         if (!string.IsNullOrEmpty(activeDocumentPath) && File.Exists(activeDocumentPath))
+        {
             AppendFileExcerpt(sb, activeDocumentPath, included, order, ref budget, maxBytes: budget / 2);
+            queries.Add($"active document: {_repo.ToRepoRelative(activeDocumentPath)}");
+        }
 
         // 2. Explicit @-mentions.
-        foreach (Match m in Regex.Matches(userPrompt, @"@([^\s]+)"))
+        var mentions = Regex.Matches(userPrompt, @"@([^\s]+)").Select(m => m.Groups[1].Value).ToList();
+        foreach (var mtext in mentions)
         {
-            var mentioned = _repo.ToAbsolute(m.Groups[1].Value);
+            var mentioned = _repo.ToAbsolute(mtext);
             if (File.Exists(mentioned))
                 AppendFileExcerpt(sb, mentioned, included, order, ref budget, maxBytes: 4096);
         }
+        if (mentions.Count > 0) queries.Add("@-mentions: " + string.Join(", ", mentions));
 
         // 3. Overview/"what is this project" queries: keyword search alone matches junk (a stray
         //    word in .gitignore), so seed the README and the main entry-point source directly.
         if (IsOverviewQuery(userPrompt))
         {
-            foreach (var path in OverviewSeedFiles())
+            var seeds = OverviewSeedFiles().ToList();
+            foreach (var path in seeds)
             {
                 if (budget <= 0) break;
                 AppendFileExcerpt(sb, path, included, order, ref budget, maxBytes: Math.Min(budget, 6000));
             }
+            if (seeds.Count > 0)
+                queries.Add("overview seed (README + entry-point): " +
+                    string.Join(", ", seeds.Select(p => _repo.ToRepoRelative(p))));
         }
+
+        // Concept terms extracted from the prompt - fired at BOTH the code graph and the trigram index.
+        var termList = ExtractTerms(userPrompt).ToList();
 
         // 3.5 Code graph: seed the DEFINITIONS whose names match the prompt's concept tokens, so
         //     the model sees the actual methods/classes (e.g. SystemProcessClassifier + Classify)
         //     up front - even if it later issues a poor search query. This is the symbol-aware
         //     bridge from natural language to code vocabulary.
-        if (_graph.HasGraph && budget > 0)
+        if (_graph.HasGraph && budget > 0 && termList.Count > 0)
         {
+            queries.Add("code-graph symbol tokens: " + string.Join(", ", termList));
             // Search per concept-token and round-robin merge, so EVERY concept in the prompt is
             // represented (e.g. "user" -> IsUserProcess, "system" -> SystemProcessClassifier) instead
             // of one common token like "activity" flooding the results.
-            var termList = ExtractTerms(userPrompt).ToList();
             var perTerm = termList.Select(t => _graph.SearchSymbols(t,
                 SymbolKindGroup.Callables | SymbolKindGroup.Types, 4)).ToList();
             var symHits = new List<SymbolHit>();
@@ -101,6 +115,8 @@ public class CodeRetrievalService : ICodeRetrievalService
                 sb.Append(block);
                 budget -= block.Length;
                 foreach (var h in symHits) order.Add($"{_repo.ToRepoRelative(h.Symbol.FilePath)}:{h.Symbol.StartLine}");
+                queries.Add("code-graph matched symbols: " +
+                    string.Join(", ", symHits.Take(8).Select(h => h.Symbol.Qualified)));
 
                 // Seed the source of the top few matched definitions (bodies / class headers).
                 foreach (var h in symHits.Take(4))
@@ -112,8 +128,8 @@ public class CodeRetrievalService : ICodeRetrievalService
         }
 
         // 4. Trigram search on candidate identifiers / phrases (skip low-signal config/dotfiles).
-        var terms = ExtractTerms(userPrompt);
-        foreach (var term in terms)
+        if (termList.Count > 0) queries.Add("trigram index terms: " + string.Join(", ", termList));
+        foreach (var term in termList)
         {
             if (budget <= 0) break;
             var hits = _index.Search(term, 8);
@@ -127,7 +143,7 @@ public class CodeRetrievalService : ICodeRetrievalService
         }
 
         var context = sb.Length == 0 ? string.Empty : "Relevant repository context:\n" + sb;
-        return new RetrievalResult(context, order);
+        return new RetrievalResult(context, order, queries);
     }
 
     /// <summary>Seed the source of a symbol definition (method body / class header) into the context.</summary>
