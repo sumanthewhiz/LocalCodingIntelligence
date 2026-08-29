@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using LocalCodingIntelligence.Models;
 using Microsoft.Extensions.Logging;
 
 namespace LocalCodingIntelligence.Services;
@@ -7,6 +8,7 @@ namespace LocalCodingIntelligence.Services;
 public class CodeRetrievalService : ICodeRetrievalService
 {
     private readonly ITrigramIndexService _index;
+    private readonly ICodeGraphService _graph;
     private readonly IRepositoryService _repo;
     private readonly ISettingsService _settings;
     private readonly ILogger<CodeRetrievalService> _logger;
@@ -14,10 +16,11 @@ public class CodeRetrievalService : ICodeRetrievalService
     private static readonly Regex IdentifierRegex =
         new(@"[A-Za-z_][A-Za-z0-9_]{2,}", RegexOptions.Compiled);
 
-    public CodeRetrievalService(ITrigramIndexService index, IRepositoryService repo,
-        ISettingsService settings, ILogger<CodeRetrievalService> logger)
+    public CodeRetrievalService(ITrigramIndexService index, ICodeGraphService graph,
+        IRepositoryService repo, ISettingsService settings, ILogger<CodeRetrievalService> logger)
     {
         _index = index;
+        _graph = graph;
         _repo = repo;
         _settings = settings;
         _logger = logger;
@@ -55,6 +58,59 @@ public class CodeRetrievalService : ICodeRetrievalService
             }
         }
 
+        // 3.5 Code graph: seed the DEFINITIONS whose names match the prompt's concept tokens, so
+        //     the model sees the actual methods/classes (e.g. SystemProcessClassifier + Classify)
+        //     up front - even if it later issues a poor search query. This is the symbol-aware
+        //     bridge from natural language to code vocabulary.
+        if (_graph.HasGraph && budget > 0)
+        {
+            // Search per concept-token and round-robin merge, so EVERY concept in the prompt is
+            // represented (e.g. "user" -> IsUserProcess, "system" -> SystemProcessClassifier) instead
+            // of one common token like "activity" flooding the results.
+            var termList = ExtractTerms(userPrompt).ToList();
+            var perTerm = termList.Select(t => _graph.SearchSymbols(t,
+                SymbolKindGroup.Callables | SymbolKindGroup.Types, 4)).ToList();
+            var symHits = new List<SymbolHit>();
+            var seenSym = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int rank = 0; rank < 4 && symHits.Count < 8; rank++)
+                foreach (var list in perTerm)
+                {
+                    if (rank >= list.Count) continue;
+                    var s = list[rank].Symbol;
+                    if (seenSym.Add($"{s.Qualified}@{s.FilePath}:{s.StartLine}")) symHits.Add(list[rank]);
+                    if (symHits.Count >= 8) break;
+                }
+
+            if (symHits.Count > 0)
+            {
+                var head = new StringBuilder("\n=== Relevant symbols (tree-sitter code graph) ===\n");
+                var seededContainers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var h in symHits)
+                {
+                    var s = h.Symbol;
+                    int callers = _graph.ReferencingFiles(s.Name).Count;
+                    head.AppendLine($"- [{s.Kind}] {s.Qualified}  {_repo.ToRepoRelative(s.FilePath)}:{s.StartLine}"
+                        + (callers > 0 ? $"  (called from {callers} file(s))" : ""));
+                    // For a matched type, also list its member methods so their names surface.
+                    if (CodeSymbol.GroupOf(s.Kind) == SymbolKindGroup.Types && seededContainers.Add(s.Name))
+                        foreach (var m in _graph.MembersOf(s.Name).Where(m =>
+                                     CodeSymbol.GroupOf(m.Kind) == SymbolKindGroup.Callables).Take(12))
+                            head.AppendLine($"    . {m.Kind} {m.Name}  {_repo.ToRepoRelative(m.FilePath)}:{m.StartLine}");
+                }
+                var block = head.ToString();
+                sb.Append(block);
+                budget -= block.Length;
+                foreach (var h in symHits) order.Add($"{_repo.ToRepoRelative(h.Symbol.FilePath)}:{h.Symbol.StartLine}");
+
+                // Seed the source of the top few matched definitions (bodies / class headers).
+                foreach (var h in symHits.Take(4))
+                {
+                    if (budget <= 0) break;
+                    AppendSymbolExcerpt(sb, h.Symbol, included, order, ref budget);
+                }
+            }
+        }
+
         // 4. Trigram search on candidate identifiers / phrases (skip low-signal config/dotfiles).
         var terms = ExtractTerms(userPrompt);
         foreach (var term in terms)
@@ -72,6 +128,31 @@ public class CodeRetrievalService : ICodeRetrievalService
 
         var context = sb.Length == 0 ? string.Empty : "Relevant repository context:\n" + sb;
         return new RetrievalResult(context, order);
+    }
+
+    /// <summary>Seed the source of a symbol definition (method body / class header) into the context.</summary>
+    private void AppendSymbolExcerpt(StringBuilder sb, CodeSymbol s, HashSet<string> included,
+        List<string> order, ref int budget)
+    {
+        var key = $"{s.FilePath}#{s.StartLine}";
+        if (!included.Add(key)) return;
+        try
+        {
+            if (!File.Exists(s.FilePath)) return;
+            var lines = File.ReadAllLines(s.FilePath);
+            int start = Math.Max(1, s.StartLine);
+            int end = Math.Min(lines.Length, Math.Min(s.EndLine, start + 40)); // cap long bodies
+            var rel = _repo.ToRepoRelative(s.FilePath);
+            var excerpt = new StringBuilder();
+            excerpt.Append($"\n=== {s.Qualified} [{s.Kind}] {rel}:{start}-{end} ===\n");
+            for (int i = start; i <= end; i++)
+                excerpt.Append($"{i}: {lines[i - 1]}\n");
+            var block = excerpt.ToString();
+            sb.Append(block);
+            budget -= block.Length;
+            order.Add($"{rel}:{start}");
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Symbol excerpt failed for {Sym}", s.Qualified); }
     }
 
     private static readonly string[] OverviewCues =

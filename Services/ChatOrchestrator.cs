@@ -14,6 +14,7 @@ public class ChatOrchestrator : IChatOrchestrator
     private readonly IWorkspaceEditService _edit;
     private readonly IBuildService _build;
     private readonly ITrigramIndexService _index;
+    private readonly ICodeGraphService _graph;
     private readonly IChatStore _chatStore;
     private readonly ISettingsService _settings;
     private readonly ILogger<ChatOrchestrator> _logger;
@@ -25,6 +26,7 @@ public class ChatOrchestrator : IChatOrchestrator
         IWorkspaceEditService edit,
         IBuildService build,
         ITrigramIndexService index,
+        ICodeGraphService graph,
         IChatStore chatStore,
         ISettingsService settings,
         ILogger<ChatOrchestrator> logger)
@@ -35,6 +37,7 @@ public class ChatOrchestrator : IChatOrchestrator
         _edit = edit;
         _build = build;
         _index = index;
+        _graph = graph;
         _chatStore = chatStore;
         _settings = settings;
         _logger = logger;
@@ -48,7 +51,10 @@ To act, reply with a SINGLE fenced ```json code block containing exactly one act
 Output only that JSON block - no prose around it.
 
 Available actions (JSON "action" field):
-- {"action":"search_code","query":"text"}            -> search the repo (trigram index)
+- {"action":"search_code","query":"text"}            -> hybrid search: tree-sitter symbol graph (definitions) + trigram substring
+- {"action":"find_definition","name":"SymbolName"}    -> jump to where a function/method/class/etc. is DEFINED
+- {"action":"find_references","name":"SymbolName"}     -> list where a function/method is CALLED/used (callers)
+- {"action":"list_symbols","path":"relative/file"}     -> outline: all symbols defined in a file
 - {"action":"list_dir","path":"relative/dir"}         -> list a directory
 - {"action":"read_file","path":"relative/file","startLine":1,"endLine":80} -> read a file (range optional)
 - {"action":"apply_edit","path":"relative/file","oldString":"unique existing text","newString":"replacement"} -> change part of a file
@@ -57,6 +63,11 @@ Available actions (JSON "action" field):
 - {"action":"delete_file","path":"relative/file"}     -> delete a file
 - {"action":"build"}                                   -> compile the repository and get any errors
 - {"action":"final","answer":"your answer to the user"} -> finish
+
+Navigation tips (a tree-sitter code graph is available):
+- To find "which method/function does X", use search_code with the concept; results list DEFINITIONS
+  (kind + file:line) first. Then use find_references on a candidate to see who calls it - the central
+  method is usually the one called from many places. Use find_definition to read the exact method.
 
 CRITICAL rules:
 - If the user asks you to add, change, fix, refactor, implement, rename, or remove code, you MUST
@@ -95,13 +106,14 @@ CRITICAL rules:
             $"Received your prompt ({CountWords(userMessage)} words)." +
             (wantsEdit ? " Looks like a change request - I'll edit files and verify the build." : " Preparing local context.")));
 
-        // Retrieve relevant code from the on-device trigram index.
+        // Retrieve relevant code from the code graph (tree-sitter) + trigram index.
         var retrieval = _retrieval.BuildContext(userMessage, activeDocumentPath);
+        string retrievalSrc = _graph.HasGraph ? "Code graph + trigram" : "Trigram index";
         onStep(retrieval.IncludedFiles.Count > 0
             ? new AgentStep("retrieval",
-                $"Trigram index -> pulled {retrieval.IncludedFiles.Count} relevant excerpt(s): {JoinFiles(retrieval.IncludedFiles)}")
+                $"{retrievalSrc} -> pulled {retrieval.IncludedFiles.Count} relevant excerpt(s): {JoinFiles(retrieval.IncludedFiles)}")
             : new AgentStep("retrieval",
-                "Trigram index -> no direct matches; the agent will search on demand."));
+                $"{retrievalSrc} -> no direct matches; the agent will search on demand."));
 
         int maxIter = _settings.Defaults.MaxAgentIterations;
         string finalAnswer = string.Empty;
@@ -349,7 +361,10 @@ CRITICAL rules:
         var trimmed = observation.Trim();
         return action.ToLowerInvariant() switch
         {
-            "search_code" => "Index results:\n" + Truncate(trimmed, 300),
+            "search_code" => "Index results:\n" + Truncate(trimmed, 400),
+            "find_definition" => "Definition:\n" + Truncate(trimmed, 400),
+            "find_references" => "References:\n" + Truncate(trimmed, 400),
+            "list_symbols" => "Outline:\n" + Truncate(trimmed, 400),
             "read_file" => $"Read {observation.Split('\n').Length} line(s) from file.",
             "list_dir" => "Directory listing:\n" + Truncate(trimmed, 200),
             "build" => Truncate(trimmed, 500),
@@ -442,6 +457,9 @@ CRITICAL rules:
     private static string DescribeAction(ToolCall c) => c.Action.ToLowerInvariant() switch
     {
         "search_code" => $"Searching for \"{c.Query}\"...",
+        "find_definition" => $"Finding definition of {c.Name}...",
+        "find_references" => $"Finding references to {c.Name}...",
+        "list_symbols" => $"Outlining symbols in {c.Path}...",
         "list_dir" => $"Listing {c.Path}...",
         "read_file" => $"Reading {c.Path}...",
         "write_file" => $"Writing {c.Path}...",
@@ -459,7 +477,13 @@ CRITICAL rules:
             switch (call.Action.ToLowerInvariant())
             {
                 case "search_code":
-                    return (SearchCode(call.Query ?? string.Empty), false);
+                    return (SearchCode(call.Query ?? call.Name ?? string.Empty), false);
+                case "find_definition":
+                    return (FindDefinition(call.Name ?? call.Query ?? string.Empty), false);
+                case "find_references":
+                    return (FindReferences(call.Name ?? call.Query ?? string.Empty), false);
+                case "list_symbols":
+                    return (ListSymbols(call.Path ?? string.Empty), false);
                 case "list_dir":
                     return (ListDir(call.Path ?? "."), false);
                 case "read_file":
@@ -497,22 +521,109 @@ CRITICAL rules:
         }
     }
 
+    /// <summary>
+    /// Hybrid search: the tree-sitter symbol graph (definitions, ranked, with kind + file:line)
+    /// first, then trigram substring hits. Symbol-aware results let the model jump straight to the
+    /// method/class that matches a concept instead of guessing from raw substrings.
+    /// </summary>
     private string SearchCode(string query)
     {
-        var hits = _index.Search(query, 25);
-        if (hits.Count == 0) return "No matches found.";
         var sb = new StringBuilder();
-        int shown = 0;
-        foreach (var h in hits)
+
+        // 1. Symbol graph: definitions whose name matches the query concept.
+        if (_graph.HasGraph)
         {
-            // Skip low-signal config/metadata files (e.g. .gitignore) unless the query names one.
-            if (IsLowSignalFile(h.FilePath) &&
-                !query.Contains(Path.GetFileName(h.FilePath), StringComparison.OrdinalIgnoreCase))
-                continue;
-            sb.AppendLine($"{_repo.ToRepoRelative(h.FilePath)}:{h.Line}: {Truncate(h.Snippet, 160)}");
-            if (++shown >= 15) break;
+            var syms = _graph.SearchSymbols(query, SymbolKindGroup.All, 12);
+            if (syms.Count > 0)
+            {
+                sb.AppendLine("Symbols (tree-sitter code graph):");
+                foreach (var h in syms)
+                {
+                    var s = h.Symbol;
+                    int callers = _graph.ReferencingFiles(s.Name).Count;
+                    var tag = s.IsDefinition ? "def" : "decl";
+                    sb.AppendLine($"  [{s.Kind}/{tag}] {s.Qualified}  {_repo.ToRepoRelative(s.FilePath)}:{s.StartLine}"
+                        + (callers > 0 ? $"  (called from {callers} file(s))" : ""));
+                }
+            }
         }
-        return sb.Length == 0 ? "No relevant matches found." : sb.ToString();
+
+        // 2. Trigram substring hits (raw text), skipping low-signal files. For multiword / phrase /
+        //    "A OR B" queries, search each token so we still surface text (comments, strings, etc.).
+        var terms = QueryTerms(query);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lex = new StringBuilder();
+        int shown = 0;
+        foreach (var term in terms)
+        {
+            foreach (var h in _index.Search(term, 15))
+            {
+                if (IsLowSignalFile(h.FilePath) &&
+                    !query.Contains(Path.GetFileName(h.FilePath), StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var key = $"{h.FilePath}:{h.Line}";
+                if (!seen.Add(key)) continue;
+                lex.AppendLine($"  {_repo.ToRepoRelative(h.FilePath)}:{h.Line}: {Truncate(h.Snippet, 140)}");
+                if (++shown >= 15) break;
+            }
+            if (shown >= 15) break;
+        }
+        if (lex.Length > 0) { sb.AppendLine("Text matches (trigram):"); sb.Append(lex); }
+
+        return sb.Length == 0 ? "No matches found." : sb.ToString();
+    }
+
+    private static readonly Regex TermSplit = new(@"[^A-Za-z0-9_\-]+", RegexOptions.Compiled);
+    private static readonly HashSet<string> TermStop = new(StringComparer.OrdinalIgnoreCase)
+    { "or","and","not","the","a","an","of","to","is","are","in","on","for","with" };
+
+    /// <summary>Split a query into searchable terms: the whole query, plus meaningful tokens.</summary>
+    private static IReadOnlyList<string> QueryTerms(string query)
+    {
+        var terms = new List<string>();
+        var q = query.Trim();
+        if (q.Length >= 3) terms.Add(q);                     // try the whole phrase first
+        foreach (var t in TermSplit.Split(q))
+            if (t.Length >= 3 && !TermStop.Contains(t)) terms.Add(t);
+        return terms.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private string FindDefinition(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "Provide a symbol name.";
+        var defs = _graph.DefinitionsOf(name);
+        if (defs.Count == 0) return $"No definition found for '{name}'. Try search_code instead.";
+        var sb = new StringBuilder();
+        foreach (var d in defs.Take(10))
+            sb.AppendLine($"[{d.Kind}/{(d.IsDefinition ? "def" : "decl")}] {d.Qualified}  "
+                + $"{_repo.ToRepoRelative(d.FilePath)}:{d.StartLine}-{d.EndLine}  {Truncate(d.Signature, 120)}");
+        return sb.ToString();
+    }
+
+    private string FindReferences(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "Provide a symbol name.";
+        var refs = _graph.ReferencesTo(name, 40);
+        if (refs.Count == 0) return $"No call sites found for '{name}'.";
+        var files = _graph.ReferencingFiles(name);
+        var sb = new StringBuilder();
+        sb.AppendLine($"'{name}' is called from {files.Count} file(s):");
+        foreach (var r in refs.Take(20))
+            sb.AppendLine($"  {_repo.ToRepoRelative(r.FilePath)}:{r.Line}"
+                + (string.IsNullOrEmpty(r.CallerQualified) ? "" : $"  in {r.CallerQualified}"));
+        return sb.ToString();
+    }
+
+    private string ListSymbols(string path)
+    {
+        var abs = _repo.ToAbsolute(path);
+        if (!_repo.IsWithinRepo(abs)) return "Path outside repository.";
+        var syms = _graph.SymbolsInFile(abs);
+        if (syms.Count == 0) return "No symbols (file not parsed or unsupported language).";
+        var sb = new StringBuilder();
+        foreach (var s in syms)
+            sb.AppendLine($"  {s.StartLine,5}  [{s.Kind}] {s.Qualified}");
+        return sb.ToString();
     }
 
     private static readonly HashSet<string> LowSignalNames = new(StringComparer.OrdinalIgnoreCase)

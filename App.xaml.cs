@@ -48,6 +48,7 @@ public partial class App : Application
         sc.AddSingleton<ISettingsService, SettingsService>();
         sc.AddSingleton<IRepositoryService, RepositoryService>();
         sc.AddSingleton<ITrigramIndexService, TrigramIndexService>();
+        sc.AddSingleton<ICodeGraphService, CodeGraphService>();
         sc.AddSingleton<ICodeRetrievalService, CodeRetrievalService>();
         sc.AddSingleton<IWorkspaceEditService, WorkspaceEditService>();
         sc.AddSingleton<IBuildService, BuildService>();

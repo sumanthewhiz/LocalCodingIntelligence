@@ -18,7 +18,7 @@ your CPU or NPU via **Foundry Local**; no code and no prompts ever leave the dev
 4. [How it works (end-to-end workflow)](#how-it-works)
 5. [Architecture](#architecture)
 6. [The agentic tool loop](#the-agentic-tool-loop)
-7. [Trigram index & retrieval](#trigram-index--retrieval)
+7. [Code graph (tree-sitter) & trigram index](#code-graph-tree-sitter--trigram-index)
 8. [On-device models (Foundry Local)](#on-device-models-foundry-local)
 9. [Chat memory & compaction](#chat-memory--compaction)
 10. [Tech stack](#tech-stack)
@@ -41,7 +41,8 @@ device**:
   egress is Foundry Local's one-time model/execution-provider download.
 - **CPU/NPU only.** It deliberately targets execution providers that run on **NPU or CPU**
   (never a GPU-exclusive path), so it works on ordinary laptops and Copilot+ PCs.
-- **Repo-aware.** A trigram index and retrieval layer ground the model in *your* codebase.
+- **Repo-aware.** A **tree-sitter code graph** plus a trigram index ground the model in *your*
+  codebase — it can find code by *symbol* (definitions, references, members), not just substrings.
 - **Transparent.** The chat shows the actual step-by-step workflow (prompt → retrieval →
   model → tools → answer) so you can see *how* an answer was produced.
 
@@ -110,9 +111,9 @@ Assistant  ->  "The ChatOrchestrator class coordinates ..."   (the answer)
 Step by step:
 
 1. **Prompt.** Your message is received; a workflow step is emitted.
-2. **Retrieve.** `CodeRetrievalService` queries the **trigram index** (plus the active document
-   and any `@file` mentions) to assemble a budgeted context block, and reports which excerpts it
-   pulled in.
+2. **Retrieve.** The agent grounds itself with the **tree-sitter code graph** (symbol definitions,
+   references) and the **trigram index** (substrings), plus the active document and any `@file`
+   mentions, assembling a budgeted context block and reporting which excerpts it pulled in.
 3. **Reason.** The prompt + retrieved context + compacted history are sent to the local model
    through `FoundryLocalService`.
 4. **Act (optional).** The model replies with a single JSON action. If it's a **tool** call
@@ -150,7 +151,8 @@ indexing, and file I/O run off the UI thread and marshal back through the dispat
 |---|---|
 | `FoundryLocalService` | Initializes Foundry Local, lists CPU/NPU model variants, loads a model (with device-preference + fallback), streams chat completions. |
 | `RepositoryService` | Opens a repo, computes a stable `RepoId`, enumerates files, applies ignore globs, path-safety checks. |
-| `TrigramIndexService` | Builds/persists/incrementally-updates the trigram inverted index; answers searches. |
+| `TrigramIndexService` | Builds/persists/incrementally-updates the trigram inverted index; answers substring searches. |
+| `CodeGraphService` | Parses sources with **tree-sitter** into a navigable symbol graph (definitions + call edges); answers find-definition / find-references / list-symbols. |
 | `CodeRetrievalService` | Turns a prompt into a budgeted RAG context block and reports the excerpts pulled. |
 | `ChatOrchestrator` | The agentic ReAct loop: prompt → retrieval → model → tools → answer; emits workflow steps. |
 | `WorkspaceEditService` | Applies agent edits to disk atomically (write/create/apply-edit/delete) with repo path guards; raises change events. |
@@ -171,7 +173,10 @@ system prompt instructs the model to reply with exactly one fenced ```json objec
 
 | Action | Purpose |
 |---|---|
-| `search_code` | Search the repo via the trigram index. |
+| `search_code` | Hybrid search: **tree-sitter symbol graph** (definitions, ranked, with kind + file:line) then trigram substring hits. |
+| `find_definition` | Jump to where a symbol (function/method/class/…) is **defined**. |
+| `find_references` | List where a symbol is **called/used** (callers), most cross-cutting first. |
+| `list_symbols` | Outline all symbols defined in a file. |
 | `list_dir` | List a directory. |
 | `read_file` | Read a file (optional line range). |
 | `write_file` | Overwrite/create a file with full content. |
@@ -187,23 +192,50 @@ refused, and the loop is bounded by `MaxAgentIterations`. Every edit is written 
 
 ---
 
-## Trigram index & retrieval
+## Code graph (tree-sitter) & trigram index
 
-Retrieval is powered by a persistent **trigram inverted index** (the classic Russ Cox /
-Google Code Search approach):
+Because this build is **fully offline** — no semantic embeddings, no cloud, no MCP — search is
+built from two deterministic, local layers that complement each other:
 
+### Symbol layer — the tree-sitter code graph (`CodeGraphService`)
+Every supported source file (C, C++, C#, and other tree-sitter grammars) is parsed into an AST and
+distilled into a **navigable code graph**:
+- **Definitions** — functions, methods, classes, structs, enums, unions, namespaces, fields,
+  properties — each with its *kind*, *qualified name*, *container*, *source span*, and *signature*.
+- **Call edges** — which function calls which (`call_expression` / `invocation_expression`),
+  enabling **find-references** and "who calls this" reasoning.
+- Persisted per repo (`codegraph.json`), built in the background on load and updated incrementally
+  as files change. Runs on the bundled native tree-sitter grammars (win-arm64 / win-x64) — no
+  network, no model.
+
+This makes the index **navigable and symbol-aware**: the agent can ask *find the definition of X*,
+*who calls X*, or *outline this file*, and "which method does X" is answered structurally
+(ranked definitions) rather than by substring luck. Example — for *"which method decides whether an
+activity is user- or system-initiated?"* the graph surfaces the `Classify` method and, via call
+edges, shows it is the one invoked across multiple monitors (the central decision) rather than the
+per-monitor helper functions.
+
+### Lexical layer — the trigram inverted index (`TrigramIndexService`)
+A persistent **trigram inverted index** (the classic Russ Cox / Google Code Search approach) for
+exact/substring matching, and for any file the code graph doesn't parse:
 - Each indexed file contributes the set of its 3-character substrings (case-folded); the index
   maps **trigram → file ids**.
 - A query is decomposed into trigrams; candidate files are the **intersection** of their posting
   lists, then ranked by exact/positional match.
-- **Binary files** and files above `MaxFileBytes` are skipped, along with ignore globs
-  (`.git`, `node_modules`, `bin`, `obj`, …).
-- The index is **persisted per repo** (`index.json`) and **incrementally updated** whenever files
-  change — whether edited by you outside the app or by the agent — via `FileSystemWatcher`.
+- **Binary files** and files above `MaxFileBytes` are skipped (both indexes), along with ignore
+  globs (`.git`, `node_modules`, `bin`, `obj`, `Debug`, `Release`, …).
+- Persisted per repo (`index.json`) and **incrementally updated** whenever files change — whether
+  edited by you outside the app or by the agent — via `FileSystemWatcher`.
 
-`CodeRetrievalService` layers prompt-driven retrieval on top: it prioritizes the **active
-document**, honors explicit `@path` mentions, then adds trigram hits for salient identifiers,
-all within a configurable byte budget.
+The `search_code` tool fuses both: it returns **symbol definitions first** (kind + file:line, with
+caller counts), then trigram text matches. Symbol search is **token-aware** — it splits the query
+and camelCase symbol names into tokens, so a natural-language/concept query like
+*"user-initiated OR system-initiated"* still matches `IsUserProcess`, `IsSystemProcess`, and the
+`SystemProcessClassifier` class even though nothing is literally named "user-initiated".
+`CodeRetrievalService` layers prompt-driven retrieval on top: it searches the graph **per concept
+token** (round-robin, so every concept is represented), seeds the matched **definitions + their
+members + source excerpts** into the context up front, then adds the **active document**, explicit
+`@path` mentions, and trigram hits for salient identifiers — all within a configurable byte budget.
 
 ---
 
@@ -249,10 +281,12 @@ locally.
 - **AI:** `Microsoft.AI.Foundry.Local.WinML` (on-device inference), `OpenAI` (chat client types).
 - **MVVM:** `CommunityToolkit.Mvvm` (`ObservableProperty`, `RelayCommand`,
   `NotifyCanExecuteChangedFor`).
+- **Code graph:** `TreeSitter.DotNet` (native tree-sitter + bundled grammars for C/C++/C# and more)
+  for symbol-aware, fully-local parsing.
 - **Code viewer:** `AvalonEdit` (read-only, syntax highlighting, line numbers).
 - **DI / logging:** `Microsoft.Extensions.DependencyInjection`, `Microsoft.Extensions.Logging`
   (+ a private rolling file logger — no telemetry).
-- **Persistence:** `System.Text.Json` (settings, per-repo index & chat).
+- **Persistence:** `System.Text.Json` (settings, per-repo trigram index, code graph & chat).
 
 ---
 
@@ -335,7 +369,8 @@ All under `%LOCALAPPDATA%\LocalCodingIntelligence\`:
 settings.json                      global user settings
 logs/app-YYYYMMDD.log              local rolling log (no telemetry)
 repos/<repoId>/
-  ├─ index.json                    persisted trigram index for that repo
+  ├─ index.json                    persisted trigram (lexical) index for that repo
+  ├─ codegraph.json                persisted tree-sitter symbol graph (definitions + call edges)
   └─ chat.json                     that repo's chat history + rolling summary
 ```
 

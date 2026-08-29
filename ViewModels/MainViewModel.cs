@@ -25,6 +25,7 @@ public partial class MainViewModel : ObservableObject
 {
     private readonly IRepositoryService _repo;
     private readonly ITrigramIndexService _index;
+    private readonly ICodeGraphService _graph;
     private readonly IChatStore _chatStore;
     private readonly ISettingsService _settings;
     private readonly IFileWatcherService _watcher;
@@ -51,6 +52,7 @@ public partial class MainViewModel : ObservableObject
     public MainViewModel(
         IRepositoryService repo,
         ITrigramIndexService index,
+        ICodeGraphService graph,
         IChatStore chatStore,
         ISettingsService settings,
         IFileWatcherService watcher,
@@ -62,6 +64,7 @@ public partial class MainViewModel : ObservableObject
     {
         _repo = repo;
         _index = index;
+        _graph = graph;
         _chatStore = chatStore;
         _settings = settings;
         _watcher = watcher;
@@ -194,6 +197,7 @@ public partial class MainViewModel : ObservableObject
 
             // Index: load persisted then verify/rebuild in background.
             await _index.LoadAsync(repoId);
+            await _graph.LoadAsync(_settings.RepoDataDir(repoId));
             _ = Task.Run(() => BuildIndexAsync(repoId));
 
             _watcher.Start(path);
@@ -232,7 +236,14 @@ public partial class MainViewModel : ObservableObject
             var progress = new Progress<double>(p => Dispatch(() => ProgressValue = p));
             await _index.BuildAsync(_repo.Current!.RootPath, progress, CancellationToken.None);
             await _index.SaveAsync(repoId);
-            Dispatch(() => StatusText = $"Indexed {_index.FileCount} files.");
+
+            // Tree-sitter code graph: parse supported sources into a navigable symbol graph.
+            Dispatch(() => StatusText = "Building code graph (tree-sitter)...");
+            await Task.Run(BuildCodeGraph);
+            await _graph.SaveAsync(_settings.RepoDataDir(repoId));
+
+            Dispatch(() => StatusText =
+                $"Indexed {_index.FileCount} files. Code graph: {_graph.SymbolCount} symbols, {_graph.ReferenceCount} refs.");
         }
         catch (Exception ex)
         {
@@ -245,6 +256,35 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
+    private void BuildCodeGraph()
+    {
+        _graph.Clear();
+        long maxBytes = _settings.Defaults.MaxFileBytes;
+        foreach (var file in _repo.EnumerateFiles())
+        {
+            if (!_graph.IsSupportedFile(file)) continue;
+            try
+            {
+                var fi = new FileInfo(file);
+                if (!fi.Exists || fi.Length == 0 || fi.Length > maxBytes) continue; // skip huge/vendored files
+                _graph.IndexFile(file, File.ReadAllText(file));
+            }
+            catch (Exception ex) { _logger.LogWarning(ex, "Code graph parse failed for {File}", file); }
+        }
+    }
+
+    private void GraphUpdateFile(string path)
+    {
+        if (!_graph.IsSupportedFile(path)) return;
+        try
+        {
+            var fi = new FileInfo(path);
+            if (!fi.Exists || fi.Length == 0 || fi.Length > _settings.Defaults.MaxFileBytes) { _graph.RemoveFile(path); return; }
+            _graph.IndexFile(path, File.ReadAllText(path));
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Code graph update failed for {Path}", path); }
+    }
+
     [RelayCommand]
     private void CloseRepository()
     {
@@ -252,6 +292,7 @@ public partial class MainViewModel : ObservableObject
         _watcher.Stop();
         _repo.Close();
         _index.Clear();
+        _graph.Clear();
         _chatStore.Clear();
         OpenDocuments.Clear();
         ActiveDocument = null;
@@ -300,7 +341,11 @@ public partial class MainViewModel : ObservableObject
             ActiveDocument = OpenDocuments.LastOrDefault();
     }
 
-    private void OnAppEdit(string fullPath) => Dispatch(() => ReloadIfOpen(fullPath));
+    private void OnAppEdit(string fullPath) => Dispatch(() =>
+    {
+        ReloadIfOpen(fullPath);
+        GraphUpdateFile(fullPath);
+    });
 
     private void OnFileChanged(FileChangeEvent e)
     {
@@ -311,18 +356,22 @@ public partial class MainViewModel : ObservableObject
                 case FileChangeKind.Changed:
                     ReloadIfOpen(e.FullPath);
                     _ = _index.UpdateFileAsync(e.FullPath);
+                    GraphUpdateFile(e.FullPath);
                     break;
                 case FileChangeKind.Created:
                     _ = _index.UpdateFileAsync(e.FullPath);
+                    GraphUpdateFile(e.FullPath);
                     Explorer.Refresh();
                     break;
                 case FileChangeKind.Deleted:
                     _ = _index.RemoveFileAsync(e.FullPath);
+                    _graph.RemoveFile(e.FullPath);
                     Explorer.Refresh();
                     break;
                 case FileChangeKind.Renamed:
-                    if (e.OldFullPath is not null) _ = _index.RemoveFileAsync(e.OldFullPath);
+                    if (e.OldFullPath is not null) { _ = _index.RemoveFileAsync(e.OldFullPath); _graph.RemoveFile(e.OldFullPath); }
                     _ = _index.UpdateFileAsync(e.FullPath);
+                    GraphUpdateFile(e.FullPath);
                     Explorer.Refresh();
                     break;
             }
@@ -361,6 +410,7 @@ public partial class MainViewModel : ObservableObject
             if (_repo.Current is not null)
             {
                 await _index.SaveAsync(_repo.Current.RepoId);
+                await _graph.SaveAsync(_settings.RepoDataDir(_repo.Current.RepoId));
                 await _chatStore.SaveAsync(_repo.Current.RepoId);
             }
             _watcher.Stop();
